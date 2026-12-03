@@ -1,36 +1,49 @@
-// Nonogram solver for make.fun nonogram-solver-01.
+// Nonogram solver v3 for make.fun nonogram-solver-01.
 //
-// Approach:
-//  1. Exact line solving: each row/column clue is a small automaton
-//     (state = (run index, current run length)). Forward/backward reachable
-//     sets over automaton states (bitsets with precomputed byte-image
-//     tables) give every cell value forced by that line alone. Iterating
-//     all lines to a fixpoint is generalized arc consistency.
-//  2. Search, two engines sharing the line solver:
-//     - DPLL with conflict-driven branching (branch inside the smallest
-//       unknown component, activity bumped by conflicts, phase saving,
-//       Luby restarts). Fast on small/medium puzzles.
-//     - CDCL over cell variables: line propagations become reasons via
-//       proof tracing on the automaton DP (minimal explanations), learned
-//       clauses with LBD-based restarts and clause minimization. Stronger
-//       on large puzzles where DPLL thrashes.
-//  3. Deterministic work budgets (counted in line solves, never wall
-//     clock): easy puzzles first, leftover budget flows to unsolved ones.
-//     A format-valid fallback grid is written before search starts, and
-//     overwritten whenever a verified solution is found.
+// Design (v3, rewritten after v2.1 plateaued at 6/10 on practice):
+//  1. Line solving by automaton DP with shift-based bitsets. The clue
+//     automaton state is (run index, current run length); its transitions
+//     are a left shift by one (extend a run) plus two masked terms, so a
+//     forward/backward reachable-set pass costs a handful of 32-bit ops
+//     per cell instead of table lookups. Iterating lines to a fixpoint is
+//     generalized arc consistency (GAC).
+//  2. CDCL over cell variables with lazy clause generation: a line
+//     propagation's reason is reconstructed on demand from the trail
+//     prefix, and minimized by the counterexample-path method (find an
+//     accepting path that breaks the forced value, add one disagreeing
+//     assignment, repeat; then a deletion pass). Reasons are irreducible,
+//     which keeps learnt clauses short. 1UIP analysis, VSIDS, phase
+//     saving, Luby+Glucose restarts, recursive clause minimization,
+//     failed-literal probing at level 0, and a root singleton-consistency
+//     (SAC) probing phase in some variants.
+//  3. Component decomposition: unassigned cells coupled by rows/columns
+//     form independent components. Branching is restricted to the
+//     smallest component; when it is fully assigned it is committed at
+//     level 0 (components are independent given assigned border cells,
+//     so committing one component's solution is sound) and the next
+//     component is taken up.
+//  4. Deterministic work budgets counted in line-DP units (never wall
+//     clock). CDCL trajectories on these instances are heavy-tailed, so
+//     the driver runs a small portfolio of seed/parameter variants:
+//     smalls and mediums first, then a short progress probe per large
+//     puzzle (level-0 assignment fraction), then concentrated budget on
+//     the most promising large puzzles. A format-valid fallback grid is
+//     written before search and replaced whenever a verified solution
+//     is found.
 //
-// No randomness, no clock reads, no network: output is byte-identical
-// across runs.
+// No randomness beyond fixed seeds, no clock reads, no network: output
+// is byte-identical across runs.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 const IN = process.env.MAKEFUN_INPUT_DIR || 'input';
+const OUT = process.env.MAKEFUN_OUTPUT_DIR || 'output';
 const DEBUG = !!process.env.MAKEFUN_DEBUG;
 const log = (...a) => { if (DEBUG) console.error(...a); };
-const OUT = process.env.MAKEFUN_OUTPUT_DIR || 'output';
 
-// ---------- line automaton with bitset transition tables ----------
+// ---------- line automaton (shift-based bitsets, 3 words = 96 states) ----------
+const W3 = 3;
 function buildLine(clue) {
   const k = clue.length;
   const starts = [];
@@ -47,404 +60,337 @@ function buildLine(clue) {
     t0[id(b, clue[b])] = id(b + 1, 0);
   }
   t0[id(k, 0)] = id(k, 0);
-  const accept = new Uint8Array(S);
-  accept[id(k, 0)] = 1;
-  if (k > 0) accept[id(k - 1, clue[k - 1])] = 1;
-  const W = 4; // 128 states max (runs of 1: k<=35, S<=71 for n<=70)
-  const pred = Array.from({ length: S }, () => []);
-  for (let s = 0; s < S; s++) {
-    if (t0[s] >= 0) pred[t0[s]].push([s, 0]);
-    if (t1[s] >= 0) pred[t1[s]].push([s, 1]);
+  const zeroM = new Uint32Array(W3), endM = new Uint32Array(W3);
+  const t1srcM = new Uint32Array(W3), t1dstM = new Uint32Array(W3), accM = new Uint32Array(W3);
+  const set = (m, s) => { m[s >> 5] |= 1 << (s & 31); };
+  for (let b = 0; b <= k; b++) set(zeroM, id(b, 0));
+  for (let b = 0; b < k; b++) {
+    set(endM, id(b, clue[b]));
+    for (let t = 0; t < clue[b]; t++) set(t1srcM, id(b, t));
+    for (let t = 1; t <= clue[b]; t++) set(t1dstM, id(b, t));
   }
-  const img0 = [], img1 = [], rev0 = [], rev1 = [];
-  for (let ch = 0; ch < W * 4; ch++) {
-    const t0c = new Uint32Array(256 * W), t1c = new Uint32Array(256 * W);
-    const r0 = new Uint32Array(256 * W), r1 = new Uint32Array(256 * W);
-    for (let byte = 0; byte < 256; byte++) {
-      for (let bit = 0; bit < 8; bit++) {
-        if (!(byte >> bit & 1)) continue;
-        const s = ch * 8 + bit;
-        if (s >= S) continue;
-        if (t0[s] >= 0) t0c[byte * W + (t0[s] >> 5)] |= 1 << (t0[s] & 31);
-        if (t1[s] >= 0) t1c[byte * W + (t1[s] >> 5)] |= 1 << (t1[s] & 31);
-        for (const [sp, v] of pred[s]) {
-          const t = v ? r1 : r0;
-          t[byte * W + (sp >> 5)] |= 1 << (sp & 31);
-        }
-      }
-    }
-    img0.push(t0c); img1.push(t1c); rev0.push(r0); rev1.push(r1);
-  }
-  const accMask = new Uint32Array(W);
-  for (let s = 0; s < S; s++) if (accept[s]) accMask[s >> 5] |= 1 << (s & 31);
-  return { S, t0, t1, accept, start: id(0, 0), img0, img1, rev0, rev1, pred, accMask };
+  set(accM, id(k, 0));
+  if (k > 0) set(accM, id(k - 1, clue[k - 1]));
+  return { S, k, t0, t1, zeroM, endM, t1srcM, t1dstM, accM, clue };
 }
 
-// Shared line-solver scratch space (one puzzle at a time).
 class LineKit {
   constructor(maxN) {
-    this.F = new Uint32Array((maxN + 1) * 4);
-    this.B = new Uint32Array((maxN + 1) * 4);
+    this.F = new Uint32Array((maxN + 1) * W3);
+    this.B = new Uint32Array((maxN + 1) * W3);
     this.cells = new Int8Array(maxN);
     this.out = new Int8Array(maxN);
-    this.Fa = new Float64Array((maxN + 1) * 160);
-    this.Ba = new Float64Array((maxN + 1) * 160);
+    this.path = new Int8Array(maxN);
+    this.Fc = new Float64Array((maxN + 1) * 160);
+    this.Bc = new Float64Array((maxN + 1) * 160);
+    this.work = 0;
+    this.wSolve = 0; this.wPath = 0; this.wCount = 0; this.wFrac = 0;
+    this.activeA = new Int32Array(160);
+    this.activeB = new Int32Array(160);
+    this.activeMark = new Uint8Array(160);
+    this.prevCells = new Int8Array(maxN);
   }
-  // Forward/backward reachable state sets for line L over this.cells[0..n).
-  lineFB(L, n) {
-    const W = 4, F = this.F, B = this.B, cells = this.cells;
-    F.fill(0, 0, (n + 1) * W); B.fill(0, 0, (n + 1) * W);
-    F[L.start >> 5] |= 1 << (L.start & 31);
-    for (let i = 0; i < n; i++) {
-      const c = cells[i], base = i * W, nb = (i + 1) * W;
-      for (let w = 0; w < W; w++) {
-        const word = F[base + w];
-        if (!word) continue;
-        for (let byteI = 0; byteI < 4; byteI++) {
-          const byte = (word >> (byteI * 8)) & 255;
-          if (!byte) continue;
-          const ch = w * 4 + byteI;
-          if (c !== 1) { const t = L.img0[ch]; for (let k = 0; k < W; k++) F[nb + k] |= t[byte * W + k]; }
-          if (c !== 0) { const t = L.img1[ch]; for (let k = 0; k < W; k++) F[nb + k] |= t[byte * W + k]; }
-        }
+  // Forward reachable sets into this.F (positions 0..n). Returns false if
+  // no accepting state is reachable at n.
+  forward(L, n) {
+    this.work++;
+    const F = this.F;
+    F.fill(0, 0, (n + 1) * W3);
+    F[0] = 1; // start state 0
+    return this.forwardRange(L, n, 0, F);
+  }
+  // Recompute F[from+1..n] from the existing F[from] (cells[0..from-1]
+  // unchanged since F was built). Returns accept-reachability at n.
+  forwardFrom(L, n, from) {
+    this.work++;
+    if (from <= 0) { const F = this.F; F.fill(0, 0, (n + 1) * W3); F[0] = 1; return this.forwardRange(L, n, 0, F); }
+    this.F.fill(0, (from + 1) * W3, (n + 1) * W3);
+    return this.forwardRange(L, n, from, this.F);
+  }
+  forwardRange(L, n, from, F) {
+    const cells = this.cells;
+    const { zeroM, endM, t1srcM, accM } = L;
+    for (let i = from; i < n; i++) {
+      const c = cells[i], b = i * W3, nb = b + W3;
+      const f0 = F[b], f1 = F[b + 1], f2 = F[b + 2];
+      if (c !== 1) { // image under 0: (F & zero) | shiftL(F & end)
+        const e0 = f0 & endM[0], e1 = f1 & endM[1], e2 = f2 & endM[2];
+        F[nb] |= (f0 & zeroM[0]) | (e0 << 1);
+        F[nb + 1] |= (f1 & zeroM[1]) | ((e1 << 1) | (e0 >>> 31));
+        F[nb + 2] |= (f2 & zeroM[2]) | ((e2 << 1) | (e1 >>> 31));
+      }
+      if (c !== 0) { // image under 1: shiftL(F & t1src)
+        const e0 = f0 & t1srcM[0], e1 = f1 & t1srcM[1], e2 = f2 & t1srcM[2];
+        F[nb] |= e0 << 1;
+        F[nb + 1] |= (e1 << 1) | (e0 >>> 31);
+        F[nb + 2] |= (e2 << 1) | (e1 >>> 31);
       }
     }
-    const last = n * W;
-    let ok = false;
-    for (let w = 0; w < W; w++) { B[last + w] = F[last + w] & L.accMask[w]; if (B[last + w]) ok = true; }
-    if (!ok) return false;
+    const lb = n * W3;
+    return ((F[lb] & accM[0]) | (F[lb + 1] & accM[1]) | (F[lb + 2] & accM[2])) !== 0;
+  }
+  // Backward reachable sets into B (intersected with F). fd is the first
+  // changed cell index since F/B were built (-1 = full recompute); the
+  // backward pass stops early once B stabilizes below fd.
+  backwardRange(L, n, F, B, fd) {
+    const cells = this.cells;
+    const { zeroM, endM, t1dstM, accM } = L;
+    const lb = n * W3;
+    B[lb] = F[lb] & accM[0]; B[lb + 1] = F[lb + 1] & accM[1]; B[lb + 2] = F[lb + 2] & accM[2];
     for (let i = n - 1; i >= 0; i--) {
-      const c = cells[i], base = i * W, nb = (i + 1) * W;
-      for (let w = 0; w < W; w++) {
-        const word = B[nb + w];
-        if (!word) continue;
-        for (let byteI = 0; byteI < 4; byteI++) {
-          const byte = (word >> (byteI * 8)) & 255;
-          if (!byte) continue;
-          const ch = w * 4 + byteI;
-          if (c !== 1) { const t = L.rev0[ch]; for (let k = 0; k < W; k++) B[base + k] |= t[byte * W + k]; }
-          if (c !== 0) { const t = L.rev1[ch]; for (let k = 0; k < W; k++) B[base + k] |= t[byte * W + k]; }
-        }
+      const c = cells[i], b = i * W3, nb = b + W3;
+      const g0 = B[nb], g1 = B[nb + 1], g2 = B[nb + 2];
+      let r0 = 0, r1 = 0, r2 = 0;
+      if (c !== 1) { // preimage under 0: (B & zero) | (shiftR(B) & end)
+        r0 |= (g0 & zeroM[0]) | (((g0 >>> 1) | (g1 << 31)) & endM[0]);
+        r1 |= (g1 & zeroM[1]) | (((g1 >>> 1) | (g2 << 31)) & endM[1]);
+        r2 |= (g2 & zeroM[2]) | ((g2 >>> 1) & endM[2]);
       }
+      if (c !== 0) { // preimage under 1: shiftR(B & t1dst)
+        const e0 = g0 & t1dstM[0], e1 = g1 & t1dstM[1], e2 = g2 & t1dstM[2];
+        r0 |= (e0 >>> 1) | (e1 << 31);
+        r1 |= (e1 >>> 1) | (e2 << 31);
+        r2 |= e2 >>> 1;
+      }
+      const nb0 = r0 & F[b], nb1 = r1 & F[b + 1], nb2 = r2 & F[b + 2];
+      if (i < fd && nb0 === B[b] && nb1 === B[b + 1] && nb2 === B[b + 2]) break;
+      B[b] = nb0; B[b + 1] = nb1; B[b + 2] = nb2;
     }
-    return true;
   }
-  fBit(i, s) { return (this.F[i * 4 + (s >> 5)] >> (s & 31)) & 1; }
-  bBit(i, s) { return (this.B[i * 4 + (s >> 5)] >> (s & 31)) & 1; }
-  // Solve line: fills this.out with forced values (-1 unknown).
-  // Returns false on contradiction.
+  backward(L, n) { this.backwardRange(L, n, this.F, this.B, -1); }
+  // Solve line over this.cells[0..n): fills this.out with forced values
+  // (-1 unknown). Returns false on contradiction. Incremental: F/B are
+  // cached per line object (L.incF/L.incB with a cells snapshot); only
+  // the changed suffix/prefix is recomputed. The snapshot makes the
+  // cache sound even when several solver variants share line objects.
   solveLine(L, n) {
-    if (!this.lineFB(L, n)) return false;
-    const W = 4, F = this.F, B = this.B, cells = this.cells, out = this.out;
+    this.work++;
+    this.wSolve++;
+    const cells = this.cells, out = this.out;
+    if (!L.incF) {
+      L.incF = new Uint32Array((n + 1) * W3);
+      L.incB = new Uint32Array((n + 1) * W3);
+      L.incCells = new Int8Array(n);
+      L.incValid = false;
+    }
+    const F = L.incF, B = L.incB;
+    let fd = -1;
+    if (L.incValid) {
+      for (let i = 0; i < n; i++) if (cells[i] !== L.incCells[i]) { fd = i; break; }
+      if (fd >= 0) {
+        F.fill(0, (fd + 1) * W3, (n + 1) * W3);
+        if (!this.forwardRange(L, n, fd, F)) { L.incValid = false; return false; }
+        this.backwardRange(L, n, F, B, fd);
+      }
+    } else {
+      F.fill(0, 0, (n + 1) * W3); F[0] = 1;
+      if (!this.forwardRange(L, n, 0, F)) { L.incValid = false; return false; }
+      this.backwardRange(L, n, F, B, -1);
+    }
+    L.incCells.set(cells.subarray(0, n));
+    L.incValid = true;
+    const { zeroM, endM, t1srcM } = L;
     for (let i = 0; i < n; i++) {
       const c = cells[i];
       if (c >= 0) { out[i] = c; continue; }
-      const base = i * W, nb = (i + 1) * W;
-      let can0 = false, can1 = false;
-      for (let v = 0; v <= 1; v++) {
-        const tabs = v ? L.img1 : L.img0;
-        let hit = false;
-        for (let w = 0; w < W && !hit; w++) {
-          const word = F[base + w];
-          if (!word) continue;
-          for (let byteI = 0; byteI < 4; byteI++) {
-            const byte = (word >> (byteI * 8)) & 255;
-            if (!byte) continue;
-            const t = tabs[w * 4 + byteI];
-            for (let k = 0; k < W; k++) { if (t[byte * W + k] & B[nb + k]) { hit = true; break; } }
-            if (hit) break;
-          }
-        }
-        if (v === 0) can0 = hit; else can1 = hit;
-      }
-      if (!can0 && !can1) return false;
+      const b = i * W3, nb = b + W3;
+      const f0 = F[b], f1 = F[b + 1], f2 = F[b + 2];
+      const g0 = B[nb], g1 = B[nb + 1], g2 = B[nb + 2];
+      // can1: shiftL(F & t1src) meets B
+      const a0 = f0 & t1srcM[0], a1 = f1 & t1srcM[1], a2 = f2 & t1srcM[2];
+      const can1 = (((a0 << 1) & g0) | (((a1 << 1) | (a0 >>> 31)) & g1) | (((a2 << 1) | (a1 >>> 31)) & g2)) !== 0;
+      // can0: ((F & zero) | shiftL(F & end)) meets B
+      const e0 = f0 & endM[0], e1 = f1 & endM[1], e2 = f2 & endM[2];
+      const can0 = ((((f0 & zeroM[0]) | (e0 << 1)) & g0) | (((f1 & zeroM[1]) | ((e1 << 1) | (e0 >>> 31))) & g1) | (((f2 & zeroM[2]) | ((e2 << 1) | (e1 >>> 31))) & g2)) !== 0;
+      if (!can0 && !can1) { L.incValid = false; return false; }
       out[i] = can0 && can1 ? -1 : can1 ? 1 : 0;
     }
     return true;
   }
-  // Minimal explanations by proof tracing on the DP (used by CDCL).
-  explainF(L, n, i, s, memo) {
-    const key = i * L.S + s;
-    if (memo[key]) return memo[key];
-    const cells = this.cells;
-    const acc = new Set();
-    memo[key] = acc;
-    if (i === 0) return acc;
-    const c = cells[i - 1];
-    for (const [sp, v] of L.pred[s]) {
-      if (c >= 0 && c !== v) { acc.add(i - 1); continue; }
-      if (!this.fBit(i - 1, sp)) { for (const x of this.explainF(L, n, i - 1, sp, memo)) acc.add(x); }
+  // Find one accepting path consistent with this.cells; fills this.path.
+  // Returns false if none. Deterministic predecessor choice.
+  findPath(L, n, fromPos = 0) {
+    this.wPath++;
+    if (!(fromPos > 0 ? this.forwardFrom(L, n, fromPos) : this.forward(L, n))) return false;
+    const F = this.F, cells = this.cells, path = this.path;
+    const { S, accM, t0, t1 } = L;
+    let s = -1;
+    const lb = n * W3;
+    for (let st = 0; st < S; st++) if (((accM[st >> 5] >> (st & 31)) & 1) && ((F[lb + (st >> 5)] >> (st & 31)) & 1)) { s = st; break; }
+    if (s < 0) return false;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = cells[i];
+      const b = i * W3;
+      let done = false;
+      // try value 1 first when allowed: predecessor s-1 via t1
+      if (c !== 0 && s > 0 && t1[s - 1] === s && ((F[b + ((s - 1) >> 5)] >> ((s - 1) & 31)) & 1)) { path[i] = 1; s = s - 1; done = true; }
+      else if (c !== 1) {
+        if (t0[s] === s && ((F[b + (s >> 5)] >> (s & 31)) & 1)) { path[i] = 0; done = true; }
+        else if (s > 0 && t0[s - 1] === s && ((F[b + ((s - 1) >> 5)] >> ((s - 1) & 31)) & 1)) { path[i] = 0; s = s - 1; done = true; }
+      }
+      if (!done) return false; // cannot happen if forward() succeeded
     }
-    return acc;
+    return true;
   }
-  explainB(L, n, i, s, memo, memoF) {
-    const key = i * L.S + s;
-    if (memo[key]) return memo[key];
-    const { t0, t1, accept } = L;
-    const cells = this.cells;
-    const acc = new Set();
-    memo[key] = acc;
-    if (i === n) { if (accept[s]) { for (const x of this.explainF(L, n, n, s, memoF)) acc.add(x); } return acc; }
-    const c = cells[i];
-    for (let v = 0; v <= 1; v++) {
-      const ns = v ? t1[s] : t0[s];
-      if (ns < 0) continue;
-      if (c >= 0 && c !== v) { acc.add(i); continue; }
-      if (!this.bBit(i + 1, ns)) { for (const x of this.explainB(L, n, i + 1, ns, memo, memoF)) acc.add(x); }
-    }
-    return acc;
-  }
-  explainForced(L, n, pos, val) {
-    const { S, t0, t1 } = L;
-    const memoF = new Array((n + 1) * S), memoB = new Array((n + 1) * S);
-    const acc = new Set();
-    const tBad = val === 1 ? t0 : t1;
-    for (let s = 0; s < S; s++) {
-      const ns = tBad[s];
-      if (ns < 0) continue;
-      if (this.bBit(pos + 1, ns)) { for (const x of this.explainF(L, n, pos, s, memoF)) acc.add(x); }
-      else { for (const x of this.explainB(L, n, pos + 1, ns, memoB, memoF)) acc.add(x); }
-    }
-    return [...acc];
-  }
-  explainConflict(L, n) {
-    const { S, accept } = L;
-    const memoF = new Array((n + 1) * S);
-    const acc = new Set();
-    for (let s = 0; s < S; s++) if (accept[s]) { for (const x of this.explainF(L, n, n, s, memoF)) acc.add(x); }
-    return [...acc];
-  }
-  // Placement-count fractions per cell (root heuristics / phases).
-  lineFrac(L, n) {
-    const { S, t0, t1, accept, start } = L;
-    const F = this.Fa, B = this.Ba, cells = this.cells;
-    F.fill(0, 0, (n + 1) * S); B.fill(0, 0, (n + 1) * S);
-    F[start] = 1;
+  // Count accepting paths consistent with this.cells, capped at cap.
+  countPaths(L, n, cap) {
+    this.work++;
+    this.wCount++;
+    const { S, t0, t1, accM } = L;
+    const F = this.Fc, cells = this.cells;
+    const mark = this.activeMark;
+    F.fill(0, 0, (n + 1) * S);
+    F[0] = 1;
+    let cur = this.activeA, nxt = this.activeB;
+    cur[0] = 0;
+    let curLen = 1;
     for (let i = 0; i < n; i++) {
-      const c = cells[i], base = i * S, nb = (i + 1) * S;
+      const c = cells[i], b = i * S, nb = b + S;
+      let nxtLen = 0;
+      for (let ai = 0; ai < curLen; ai++) {
+        const s = cur[ai];
+        const f = F[b + s];
+        if (c !== 1 && t0[s] >= 0) {
+          const ns = t0[s];
+          if (!mark[ns]) { mark[ns] = 1; nxt[nxtLen++] = ns; }
+          F[nb + ns] = Math.min(cap, F[nb + ns] + f);
+        }
+        if (c !== 0 && t1[s] >= 0) {
+          const ns = t1[s];
+          if (!mark[ns]) { mark[ns] = 1; nxt[nxtLen++] = ns; }
+          F[nb + ns] = Math.min(cap, F[nb + ns] + f);
+        }
+      }
+      for (let ai = 0; ai < nxtLen; ai++) mark[nxt[ai]] = 0;
+      const tmp = cur; cur = nxt; nxt = tmp;
+      curLen = nxtLen;
+      if (!curLen) return 0;
+    }
+    let total = 0;
+    const lb = n * S;
+    for (let s = 0; s < S; s++) if ((accM[s >> 5] >> (s & 31)) & 1) total = Math.min(cap, total + F[lb + s]);
+    return total;
+  }
+  // Per-cell fraction of accepting paths with value 1 (for phases).
+  lineFrac(L, n) {
+    this.work++;
+    this.wFrac++;
+    const { S, t0, t1, accM } = L;
+    const F = this.Fc, B = this.Bc, cells = this.cells;
+    F.fill(0, 0, (n + 1) * S); B.fill(0, 0, (n + 1) * S);
+    F[0] = 1;
+    for (let i = 0; i < n; i++) {
+      const c = cells[i], b = i * S, nb = b + S;
       for (let s = 0; s < S; s++) {
-        const f = F[base + s];
+        const f = F[b + s];
         if (!f) continue;
         if (c !== 1 && t0[s] >= 0) F[nb + t0[s]] = Math.min(1e300, F[nb + t0[s]] + f);
         if (c !== 0 && t1[s] >= 0) F[nb + t1[s]] = Math.min(1e300, F[nb + t1[s]] + f);
       }
     }
-    const last = n * S;
+    const lb = n * S;
     let total = 0;
-    for (let s = 0; s < S; s++) if (accept[s]) { B[last + s] = 1; total += F[last + s]; }
+    for (let s = 0; s < S; s++) if ((accM[s >> 5] >> (s & 31)) & 1) { B[lb + s] = 1; total += F[lb + s]; }
     if (!total) return null;
     for (let i = n - 1; i >= 0; i--) {
-      const c = cells[i], base = i * S, nb = (i + 1) * S;
+      const c = cells[i], b = i * S, nb = b + S;
       for (let s = 0; s < S; s++) {
-        let b = 0;
-        if (c !== 1 && t0[s] >= 0) b += B[nb + t0[s]];
-        if (c !== 0 && t1[s] >= 0) b += B[nb + t1[s]];
-        B[base + s] = Math.min(1e300, b);
+        let v = 0;
+        if (c !== 1 && t0[s] >= 0) v += B[nb + t0[s]];
+        if (c !== 0 && t1[s] >= 0) v += B[nb + t1[s]];
+        B[b + s] = Math.min(1e300, v);
       }
     }
     const frac = new Float64Array(n);
     for (let i = 0; i < n; i++) {
-      const base = i * S, nb = (i + 1) * S;
+      const b = i * S, nb = b + S;
       let num = 0;
-      for (let s = 0; s < S; s++) if (t1[s] >= 0) num += F[base + s] * B[nb + t1[s]];
+      for (let s = 0; s < S; s++) if (t1[s] >= 0) num += F[b + s] * B[nb + t1[s]];
       frac[i] = Math.min(1, num / total);
     }
     return frac;
   }
-}
-
-// ---------- DPLL engine (v1-style recursive search) ----------
-class DPLL {
-  constructor(puz, kit) {
-    this.W = puz.W; this.H = puz.H; this.N = puz.W * puz.H;
-    this.kit = kit;
-    this.rows = puz.rowLines; this.cols = puz.colLines;
-    this.act = new Float64Array(this.N);
-    this.phase = new Int8Array(this.N).fill(-1);
-    this.bump = 1;
-    this.work = 0;
-    this.conflicts = 0;
-    this.nodes = 0;
-    this.nodeLimit = Infinity;
-    this.budget = Infinity;
-    this.restart = 1;
-    this.base = null;
-    this.parent = new Int32Array(this.N);
-    this.qR = [];
-    this.qC = [];
-    this.inQR = new Uint8Array(this.H);
-    this.inQC = new Uint8Array(this.W);
-    this.conflictLine = null;
-    // deterministic rng; seed rotates per solve slice for trajectory diversity
-    this.rngState = 777;
-    this.sliceCount = 0;
-  }
-  rnd() {
-    let x = this.rngState;
-    x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
-    this.rngState = x >>> 0;
-    return this.rngState / 4294967296;
-  }
-  loadRow(g, r) { const { W } = this; const cells = this.kit.cells; const b = r * W; for (let c = 0; c < W; c++) cells[c] = g[b + c]; }
-  loadCol(g, c) { const { W, H } = this; const cells = this.kit.cells; for (let r = 0; r < H; r++) cells[r] = g[r * W + c]; }
-  // Propagate line constraints to fixpoint on grid g, seeded with rows/cols.
-  propagate(g, seedRows, seedCols) {
-    const { W, H } = this;
-    this.qR.length = 0; this.qC.length = 0;
-    this.inQR.fill(0); this.inQC.fill(0);
-    for (const r of seedRows) if (!this.inQR[r]) { this.inQR[r] = 1; this.qR.push(r); }
-    for (const c of seedCols) if (!this.inQC[c]) { this.inQC[c] = 1; this.qC.push(c); }
-    while (this.qR.length || this.qC.length) {
-      while (this.qR.length) {
-        const r = this.qR.pop(); this.inQR[r] = 0;
-        this.work++;
-        this.loadRow(g, r);
-        if (!this.kit.solveLine(this.rows[r], W)) { this.conflictLine = { kind: 'r', idx: r }; return false; }
-        const out = this.kit.out, b = r * W;
-        for (let c = 0; c < W; c++) {
-          if (out[c] >= 0 && g[b + c] < 0) {
-            g[b + c] = out[c];
-            if (!this.inQC[c]) { this.inQC[c] = 1; this.qC.push(c); }
-          }
-        }
+  // Counterexample-path explanation. cellsA holds the assigned cells of
+  // the line (-1 = not assigned). If pos >= 0, explain why pos is forced
+  // to val; else explain why the line is contradictory under cellsA.
+  // Returns an irreducible list of positions in cellsA.
+  explain(L, n, cellsA, pos, val) {
+    const inE = new Uint8Array(n);
+    const E = [];
+    const cells = this.cells;
+    const prev = this.prevCells;
+    let havePrev = false;
+    const setup = () => {
+      for (let i = 0; i < n; i++) cells[i] = inE[i] ? cellsA[i] : -1;
+      if (pos >= 0) cells[pos] = 1 - val;
+    };
+    // findPath with incremental forward DP: consecutive setups differ in
+    // one position, so F is reused up to the first changed cell.
+    const pathNow = () => {
+      setup();
+      let from = 0;
+      if (havePrev) {
+        from = n;
+        for (let i = 0; i < n; i++) if (cells[i] !== prev[i]) { from = i; break; }
       }
-      while (this.qC.length) {
-        const c = this.qC.pop(); this.inQC[c] = 0;
-        this.work++;
-        this.loadCol(g, c);
-        if (!this.kit.solveLine(this.cols[c], H)) { this.conflictLine = { kind: 'c', idx: c }; return false; }
-        const out = this.kit.out;
-        for (let r = 0; r < H; r++) {
-          if (out[r] >= 0 && g[r * W + c] < 0) {
-            g[r * W + c] = out[r];
-            if (!this.inQR[r]) { this.inQR[r] = 1; this.qR.push(r); }
-          }
-        }
+      const ok = this.findPath(L, n, from);
+      prev.set(cells.subarray(0, n));
+      havePrev = true;
+      return ok;
+    };
+    while (true) {
+      if (!pathNow()) break;
+      const D = [];
+      for (let i = 0; i < n; i++) {
+        if (i !== pos && cellsA[i] >= 0 && !inE[i] && this.path[i] !== cellsA[i]) D.push(i);
       }
+      if (!D.length) break; // cannot happen for a valid explanation request
+      // add the disagreement nearest the explained cell
+      let best = D[0], bd = Infinity;
+      for (const d of D) { const dist = pos >= 0 ? Math.abs(d - pos) : d; if (dist < bd) { bd = dist; best = d; } }
+      inE[best] = 1; E.push(best);
     }
-    return true;
-  }
-  bumpConflict(g) {
-    const { W, H } = this;
-    const cl = this.conflictLine;
-    if (!cl) return;
-    this.conflicts++;
-    if (cl.kind === 'r') { const b = cl.idx * W; for (let c = 0; c < W; c++) if (g[b + c] >= 0) this.act[b + c] += this.bump; }
-    else { for (let r = 0; r < H; r++) if (g[r * W + cl.idx] >= 0) this.act[r * W + cl.idx] += this.bump; }
-    this.bump *= 1.05;
-    if (this.bump > 1e100) { for (let i = 0; i < this.act.length; i++) this.act[i] *= 1e-100; this.bump *= 1e-100; }
-  }
-  // Connected components of unknown cells under row/column coupling.
-  components(g) {
-    const { W, H } = this;
-    let unknownCount = 0;
-    for (let i = 0; i < g.length; i++) if (g[i] < 0) unknownCount++;
-    if (!unknownCount) return [];
-    if (unknownCount > g.length * 0.45) {
-      const all = [];
-      for (let i = 0; i < g.length; i++) if (g[i] < 0) all.push(i);
-      return [all];
+    // deletion pass: drop any element whose removal keeps the explanation
+    if (this.nodel) return E;
+    for (let i = E.length - 1; i >= 0; i--) {
+      inE[E[i]] = 0;
+      if (!pathNow()) E.splice(i, 1);
+      else inE[E[i]] = 1;
     }
-    const parent = this.parent;
-    for (let i = 0; i < g.length; i++) parent[i] = g[i] < 0 ? i : -1;
-    const find = x => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
-    for (let r = 0; r < H; r++) {
-      let f = -1;
-      for (let c = 0; c < W; c++) { const i = r * W + c; if (g[i] < 0) { if (f < 0) f = i; else { const a = find(f), b = find(i); if (a !== b) parent[a] = b; } } }
-    }
-    for (let c = 0; c < W; c++) {
-      let f = -1;
-      for (let r = 0; r < H; r++) { const i = r * W + c; if (g[i] < 0) { if (f < 0) f = i; else { const a = find(f), b = find(i); if (a !== b) parent[a] = b; } } }
-    }
-    const by = new Map();
-    for (let i = 0; i < g.length; i++) {
-      if (g[i] >= 0) continue;
-      const rt = find(i);
-      if (!by.has(rt)) by.set(rt, []);
-      by.get(rt).push(i);
-    }
-    return [...by.values()].sort((a, b) => a.length - b.length);
-  }
-  search(g) {
-    if (++this.nodes > this.nodeLimit || this.work > this.budget) return null;
-    const { W, H } = this;
-    const comps = this.components(g);
-    if (!comps.length) return g;
-    const comp = comps[0];
-    const rowU = new Int32Array(H), colU = new Int32Array(W);
-    for (const i of comp) { rowU[(i / W) | 0]++; colU[i % W]++; }
-    let best = -1, bestScore = -Infinity;
-    for (const i of comp) {
-      const tight = 1 / (1 + Math.min(rowU[(i / W) | 0], colU[i % W]));
-      const score = this.act[i] * 10 + tight * (1 + this.rnd() * 0.05);
-      if (score > bestScore) { bestScore = score; best = i; }
-    }
-    const r = (best / W) | 0, c = best % W;
-    let first = this.phase[best];
-    if (first < 0) {
-      this.loadRow(g, r); const frA = this.kit.lineFrac(this.rows[r], W); const fr = frA ? frA[c] : 0.5;
-      this.loadCol(g, c); const fcA = this.kit.lineFrac(this.cols[c], H); const fc = fcA ? fcA[r] : 0.5;
-      const p = fr * fc / (fr * fc + (1 - fr) * (1 - fc) + 1e-12);
-      first = p >= 0.5 ? 1 : 0;
-    }
-    for (const v of [first, 1 - first]) {
-      const gg = Int8Array.from(g);
-      gg[best] = v; this.phase[best] = v;
-      if (!this.propagate(gg, [r], [c])) { this.bumpConflict(gg); continue; }
-      const res = this.search(gg);
-      if (res) return res;
-      if (this.nodes > this.nodeLimit || this.work > this.budget) return null;
-    }
-    return null;
-  }
-  luby(i) {
-    let k = 1;
-    while ((1 << k) - 1 < i) k++;
-    if (i === (1 << k) - 1) return 1 << (k - 1);
-    return this.luby(i - (1 << (k - 1)) + 1);
-  }
-  // Resumable: run restarts until the work slice is spent.
-  // Returns 'solved' | 'budget' | 'unsat'.
-  solve(slice) {
-    if (this.done) return this.done;
-    const SEEDS = [777, 20240, 5150, 8675309, 424243, 13579];
-    if (this.sliceCount > 0) this.rngState = SEEDS[this.sliceCount % SEEDS.length];
-    this.sliceCount++;
-    if (!this.base) {
-      const g = new Int8Array(this.N).fill(-1);
-      const allR = [...Array(this.H).keys()], allC = [...Array(this.W).keys()];
-      if (!this.propagate(g, allR, allC)) { this.done = 'unsat'; return this.done; }
-      this.base = g;
-      if (!this.components(g).length) { this.grid = g; this.done = 'solved'; return this.done; }
-    }
-    const until = this.work + slice;
-    this.budget = until;
-    while (this.work <= until) {
-      this.nodes = 0;
-      this.nodeLimit = 100 * this.luby(this.restart);
-      const res = this.search(Int8Array.from(this.base));
-      if (res) { this.grid = res; this.done = 'solved'; return this.done; }
-      this.restart++;
-    }
-    return 'budget';
+    return E;
   }
 }
 
-// ---------- CDCL engine ----------
-class CDCL {
-  constructor(puz, kit) {
+// ---------- CDCL solver with component decomposition ----------
+class Solver {
+  constructor(puz, kit, opts) {
     this.W = puz.W; this.H = puz.H; this.N = puz.W * puz.H;
     this.kit = kit;
     this.rows = puz.rowLines; this.cols = puz.colLines;
+    this.seed = opts.seed; this.decay = opts.decay; this.probing = opts.probing;
+    this.nodel = !!opts.nodel;
+    this.sacWork = opts.sacWork || 0;
+    this.sacRestartWork = opts.sacRestartWork || 0;
+    this.sacDone = false;
+    this.sacDirty = new Set();
+    this.branchMode = opts.branch || 'vsids';
+    this.phaseMode = opts.phase || 'save';
+    this.explCache = opts.explCache ? new Map() : null;
+    this.explHits = 0; this.explMisses = 0;
+    this.rowCnt = new Float64Array(this.H);
+    this.colCnt = new Float64Array(this.W);
+    this.restartIdx = 0;
     const N = this.N;
-    this.assign = new Int8Array(N); // 0 unassigned, 1 true(filled), 2 false(empty)
+    this.assign = new Int8Array(N); // 0 unassigned, 1 filled, 2 empty
     this.level = new Int32Array(N);
-    this.reasonKind = new Uint8Array(N); // 1=line snapshot/lits in pool, 2=clause
+    this.trailPos = new Int32Array(N).fill(-1);
+    this.stamp = new Int32Array(N);
+    this.stampCtr = 0;
+    this.reasonKind = new Uint8Array(N); // 0 decision, 1 line, 2 clause, 3 committed
     this.reasonLine = new Int32Array(N);
-    this.reasonStart = new Int32Array(N);
-    this.reasonLen = new Int32Array(N);
     this.reasonClause = new Int32Array(N);
-    this.pool = [];
+    this.cacheStamp = new Int32Array(N).fill(-1);
+    this.cacheLits = new Array(N).fill(null);
     this.trail = [];
     this.trailLim = [];
     this.qhead = 0;
@@ -457,83 +403,109 @@ class CDCL {
     this.heapPos = new Int32Array(N).fill(-1);
     this.lineQueue = [];
     this.inQueue = new Uint8Array(this.W + this.H);
-    this.work = 0;
     this.conflicts = 0;
+    this.decisions = 0;
+    this.probes = 0;
+    this.commits = 0;
     this.varInc = 1;
-    this.lbdSum = 0;
-    this.lbdCount = 0;
-    this.restartIdx = 0;
+    this.lbdSum = 0; this.lbdCount = 0;
+    this.lbdQueue = []; this.lbdQueueSum = 0;
     this.confSinceRestart = 0;
-    this.snap = null;
-    this.snapPos = null;
+    this.branchSet = null;
+    this.branchMask = new Uint8Array(N);
+    this.probeChoice = -1;
+    this.done = null;
+    this.started = false;
+    this.parent = new Int32Array(N);
+    this.cellsA = new Int8Array(Math.max(this.W, this.H));
   }
-  litVal(lit) { const a = this.assign[lit >> 1]; if (a === 0) return 0; const isTrue = (a === 1) === ((lit & 1) === 0); return isTrue ? 1 : -1; }
-  enqueue(lit) {
+  litVal(lit) { const a = this.assign[lit >> 1]; if (a === 0) return 0; return ((a === 1) === ((lit & 1) === 0)) ? 1 : -1; }
+  falseLit(cell) { return (cell << 1) | (this.assign[cell] === 1 ? 1 : 0); }
+  enqueue(lit, kind, data) {
     const v = this.litVal(lit);
     if (v !== 0) return v > 0;
     const cell = lit >> 1;
     this.assign[cell] = (lit & 1) === 0 ? 1 : 2;
     this.level[cell] = this.trailLim.length;
+    this.trailPos[cell] = this.trail.length;
+    this.stamp[cell] = ++this.stampCtr;
+    this.reasonKind[cell] = kind;
+    if (kind === 1) this.reasonLine[cell] = data;
+    if (kind === 2) this.reasonClause[cell] = data;
     this.trail.push(lit);
     this.queueLine((cell / this.W) | 0);
     this.queueLine(this.H + (cell % this.W));
+    if (this.trailLim.length === 0) { this.sacDirty.add((cell / this.W) | 0); this.sacDirty.add(this.H + (cell % this.W)); }
     return true;
   }
   queueLine(li) { if (!this.inQueue[li]) { this.inQueue[li] = 1; this.lineQueue.push(li); } }
+  // --- heap over branchSet vars, max activity ---
   heapLess(a, b) { return this.activity[a] > this.activity[b]; }
-  heapInsert(v) {
-    if (this.heapPos[v] >= 0) return;
-    let i = this.heap.length;
-    this.heap.push(v); this.heapPos[v] = i;
-    while (i > 0) { const p = (i - 1) >> 1; if (!this.heapLess(this.heap[i], this.heap[p])) break; this.heapSwap(i, p); i = p; }
-  }
   heapSwap(i, j) { const h = this.heap; const t = h[i]; h[i] = h[j]; h[j] = t; this.heapPos[h[i]] = i; this.heapPos[h[j]] = j; }
+  heapUp(i) { while (i > 0) { const p = (i - 1) >> 1; if (!this.heapLess(this.heap[i], this.heap[p])) break; this.heapSwap(i, p); i = p; } }
+  heapDown(i) {
+    const h = this.heap;
+    while (true) {
+      let l = 2 * i + 1, r = l + 1, m = i;
+      if (l < h.length && this.heapLess(h[l], h[m])) m = l;
+      if (r < h.length && this.heapLess(h[r], h[m])) m = r;
+      if (m === i) break;
+      this.heapSwap(i, m); i = m;
+    }
+  }
+  heapInsert(v) {
+    if (this.heapPos[v] >= 0 || !this.branchMask[v]) return;
+    this.heapPos[v] = this.heap.length;
+    this.heap.push(v);
+    this.heapUp(this.heap.length - 1);
+  }
   heapPop() {
     const h = this.heap;
     const top = h[0];
     const last = h.pop();
     this.heapPos[top] = -1;
-    if (h.length) {
-      h[0] = last; this.heapPos[last] = 0;
-      let i = 0;
-      while (true) {
-        let l = 2 * i + 1, r = l + 1, m = i;
-        if (l < h.length && this.heapLess(h[l], h[m])) m = l;
-        if (r < h.length && this.heapLess(h[r], h[m])) m = r;
-        if (m === i) break;
-        this.heapSwap(i, m); i = m;
-      }
-    }
+    if (h.length) { h[0] = last; this.heapPos[last] = 0; this.heapDown(0); }
     return top;
   }
-  heapIncrease(v) {
-    let i = this.heapPos[v];
-    if (i < 0) return;
-    while (i > 0) { const p = (i - 1) >> 1; if (!this.heapLess(this.heap[i], this.heap[p])) break; this.heapSwap(i, p); i = p; }
+  heapRebuild() {
+    this.heap.length = 0;
+    this.heapPos.fill(-1);
+    for (const v of this.branchSet) if (this.assign[v] === 0) { this.heapPos[v] = this.heap.length; this.heap.push(v); }
+    for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) this.heapDown(i);
   }
   bumpVar(v) {
     this.activity[v] += this.varInc;
     if (this.activity[v] > 1e100) { for (let i = 0; i < this.N; i++) this.activity[i] *= 1e-100; this.varInc *= 1e-100; }
-    this.heapIncrease(v);
+    const i = this.heapPos[v];
+    if (i >= 0) this.heapUp(i);
   }
   loadLine(li) {
     const { W, H, assign } = this;
     const cells = this.kit.cells;
-    this.snap = [];
-    this.snapPos = [];
     if (li < H) {
-      const r = li, base = r * W;
-      for (let c = 0; c < W; c++) { const a = assign[base + c]; cells[c] = a === 0 ? -1 : a === 1 ? 1 : 0; if (a) { this.snap.push(base + c); this.snapPos.push(c); } }
-      return { L: this.rows[r], n: W, kind: 0, idx: r };
+      const base = li * W;
+      for (let c = 0; c < W; c++) { const a = assign[base + c]; cells[c] = a === 0 ? -1 : a === 1 ? 1 : 0; }
+      return { L: this.rows[li], n: W, kind: 0, idx: li };
     }
     const c = li - H;
-    for (let r = 0; r < H; r++) { const a = assign[r * W + c]; cells[r] = a === 0 ? -1 : a === 1 ? 1 : 0; if (a) { this.snap.push(r * W + c); this.snapPos.push(r); } }
+    for (let r = 0; r < H; r++) { const a = assign[r * W + c]; cells[r] = a === 0 ? -1 : a === 1 ? 1 : 0; }
     return { L: this.cols[c], n: H, kind: 1, idx: c };
   }
   cellAt(kind, idx, pos) { return kind === 0 ? idx * this.W + pos : pos * this.W + idx; }
+  explainCached(li, L, n, cellsA, pos, val) {
+    if (!this.explCache) return this.kit.explain(L, n, cellsA, pos, val);
+    let key = li + ',' + pos + ',' + val + ':';
+    for (let p = 0; p < n; p++) if (cellsA[p] >= 0) key += (p * 2 + cellsA[p]) + ',';
+    const hit = this.explCache.get(key);
+    if (hit) { this.explHits++; return hit; }
+    this.explMisses++;
+    const E = this.kit.explain(L, n, cellsA, pos, val);
+    if (this.explCache.size > 400000) this.explCache.clear();
+    this.explCache.set(key, E);
+    return E;
+  }
   propagate() {
     while (true) {
-      // watched clauses
       while (this.qhead < this.trail.length) {
         const p = this.trail[this.qhead++];
         const falseLit = p ^ 1;
@@ -545,7 +517,6 @@ class CDCL {
           if (cl.deleted) { i++; continue; }
           const lits = cl.lits;
           if (lits[0] === falseLit) { lits[0] = lits[1]; lits[1] = falseLit; }
-          // lits[1] is the false watched lit now
           const first = lits[0];
           if (this.litVal(first) === 1) { ws[j++] = ci; i++; continue; }
           let found = false;
@@ -559,79 +530,60 @@ class CDCL {
           }
           if (found) { i++; continue; }
           ws[j++] = ci; i++;
-          const fv = this.litVal(first);
-          if (fv === -1) {
+          if (this.litVal(first) === -1) {
             while (i < ws.length) ws[j++] = ws[i++];
             ws.length = j;
             return [...lits];
           }
-          this.reasonKind[first >> 1] = 2;
-          this.reasonClause[first >> 1] = ci;
-          this.enqueue(first);
+          this.enqueue(first, 2, ci);
         }
         ws.length = j;
       }
       if (!this.lineQueue.length) return null;
       const li = this.lineQueue.pop();
       this.inQueue[li] = 0;
-      this.work++;
       const { L, n, kind, idx } = this.loadLine(li);
-      const snap = this.snap, snapPos = this.snapPos;
       if (!this.kit.solveLine(L, n)) {
-        const posList = this.kit.explainConflict(L, n);
-        const confl = posList.map(p => { const cell = this.cellAt(kind, idx, p); return (cell << 1) | (this.assign[cell] === 1 ? 1 : 0); });
-        return confl.length ? confl : snap.map(cell => (cell << 1) | (this.assign[cell] === 1 ? 1 : 0));
+        const cellsA = this.cellsA;
+        for (let p = 0; p < n; p++) { const cell = this.cellAt(kind, idx, p); cellsA[p] = this.assign[cell] === 0 ? -1 : this.assign[cell] === 1 ? 1 : 0; }
+        const E = this.explainCached(li, L, n, cellsA, -1, 0);
+        return E.map(p => this.falseLit(this.cellAt(kind, idx, p)));
       }
       const out = this.kit.out;
       for (let p = 0; p < n; p++) {
         if (out[p] >= 0) {
           const cell = this.cellAt(kind, idx, p);
-          if (this.assign[cell] === 0) {
-            this.reasonKind[cell] = 1;
-            this.reasonLine[cell] = li;
-            this.reasonStart[cell] = this.pool.length;
-            this.reasonLen[cell] = snap.length;
-            for (const s of snap) this.pool.push(s);
-            this.enqueue((cell << 1) | (out[p] === 1 ? 0 : 1));
-          }
+          if (this.assign[cell] === 0) this.enqueue((cell << 1) | (out[p] === 1 ? 0 : 1), 1, li);
         }
       }
     }
   }
-  // Materialize the reason literals of var v (false lits of the reason clause).
   reasonLits(v) {
+    if (this.cacheStamp[v] === this.stamp[v]) return this.cacheLits[v];
+    let lits;
     if (this.reasonKind[v] === 2) {
-      const c = this.clauses[this.reasonClause[v]].lits;
-      return c.slice(1);
+      lits = this.clauses[this.reasonClause[v]].lits.slice(1);
+    } else if (this.reasonKind[v] === 1) {
+      const li = this.reasonLine[v];
+      const { W, H, assign } = this;
+      let L, n, kind, idx;
+      if (li < H) { L = this.rows[li]; n = W; kind = 0; idx = li; }
+      else { L = this.cols[li - H]; n = H; kind = 1; idx = li - H; }
+      const cellsA = this.cellsA;
+      const tp = this.trailPos[v];
+      for (let p = 0; p < n; p++) {
+        const cell = this.cellAt(kind, idx, p);
+        cellsA[p] = (assign[cell] !== 0 && this.trailPos[cell] < tp) ? (assign[cell] === 1 ? 1 : 0) : -1;
+      }
+      const pos = kind === 0 ? v % W : (v / W) | 0;
+      const val = assign[v] === 1 ? 1 : 0;
+      const E = this.explainCached(li, L, n, cellsA, pos, val);
+      lits = E.map(p => this.falseLit(this.cellAt(kind, idx, p)));
+    } else {
+      lits = [];
     }
-    if (this.reasonLine[v] === -2147483648) {
-      const start = this.reasonStart[v], len = this.reasonLen[v];
-      const res = [];
-      for (let i = 0; i < len; i++) res.push(this.pool[start + i]);
-      return res;
-    }
-    const li = this.reasonLine[v];
-    const start = this.reasonStart[v], len = this.reasonLen[v];
-    const { W, H, assign } = this;
-    const cells = this.kit.cells;
-    let L, n, kind, idx;
-    if (li < H) { L = this.rows[li]; n = W; kind = 0; idx = li; for (let c = 0; c < W; c++) cells[c] = -1; }
-    else { L = this.cols[li - H]; n = H; kind = 1; idx = li - H; for (let r = 0; r < H; r++) cells[r] = -1; }
-    for (let i = 0; i < len; i++) {
-      const cell = this.pool[start + i];
-      const pos = kind === 0 ? cell % W : (cell / W) | 0;
-      cells[pos] = assign[cell] === 1 ? 1 : 0;
-    }
-    const pos = kind === 0 ? v % W : (v / W) | 0;
-    const val = assign[v] === 1 ? 1 : 0;
-    this.kit.lineFB(L, n);
-    const expl = this.kit.explainForced(L, n, pos, val);
-    const lits = expl.map(p => { const cell = this.cellAt(kind, idx, p); return (cell << 1) | (assign[cell] === 1 ? 1 : 0); });
-    // cache materialized lits
-    this.reasonLine[v] = -2147483648;
-    this.reasonStart[v] = this.pool.length;
-    this.reasonLen[v] = lits.length;
-    for (const l of lits) this.pool.push(l);
+    this.cacheStamp[v] = this.stamp[v];
+    this.cacheLits[v] = lits;
     return lits;
   }
   analyze(confl) {
@@ -640,9 +592,6 @@ class CDCL {
     let pathC = 0;
     let p = -1;
     let idx = this.trail.length - 1;
-    // Effective conflict level: a line conflict can involve only lower-level
-    // vars (cancelUntil drops pending line work), so run 1UIP at the max
-    // level actually present in the conflict clause.
     let curLevel = 0;
     for (const q of confl) { const lv = this.level[q >> 1]; if (lv > curLevel) curLevel = lv; }
     if (curLevel === 0) return { clause: [], backtrackLevel: 0, lbd: 0 };
@@ -661,31 +610,51 @@ class CDCL {
         }
       }
       while (idx >= 0 && !this.seen[this.trail[idx] >> 1]) idx--;
-      if (idx < 0) return { clause: [], backtrackLevel: 0, lbd: 0 };
+      if (idx < 0) { for (const v of touched) this.seen[v] = 0; return { clause: [], backtrackLevel: 0, lbd: 0 }; }
       p = this.trail[idx--];
       this.seen[p >> 1] = 0;
       pathC--;
     } while (pathC > 0);
     learnt[0] = p ^ 1;
     levelsSeen.add(curLevel);
-    // clause minimization (self-subsuming)
+    // clause minimization: drop literals implied by the rest of the clause
     if (learnt.length > 2) {
-      const seenSet = new Set();
-      for (let i = 1; i < learnt.length; i++) seenSet.add(learnt[i] >> 1);
+      const inClause = new Set();
+      for (let i = 1; i < learnt.length; i++) inClause.add(learnt[i] >> 1);
+      const proven = new Set();
       const kept = [learnt[0]];
       for (let i = 1; i < learnt.length; i++) {
         const v = learnt[i] >> 1;
-        if (this.reasonKind[v] === 0) { kept.push(learnt[i]); continue; } // decision vars are never redundant
-        const rl = this.reasonLits(v);
-        let redundant = true;
-        for (const q of rl) {
-          const u = q >> 1;
-          if (this.level[u] > 0 && !seenSet.has(u)) { redundant = false; break; }
+        if (this.reasonKind[v] !== 1 && this.reasonKind[v] !== 2) { kept.push(learnt[i]); continue; }
+        // DFS: v is redundant iff every reason path from v hits the clause
+        // (or a level-0 var) before any decision var. Start from v's reason
+        // vars (v itself is in the clause by construction).
+        const visited = new Set([v]);
+        const stack = [];
+        for (const q of this.reasonLits(v)) {
+          const w = q >> 1;
+          if (this.level[w] > 0 && !inClause.has(w)) stack.push(w);
         }
-        if (!redundant) kept.push(learnt[i]);
+        let redundant = true;
+        while (stack.length) {
+          const u = stack.pop();
+          if (this.level[u] === 0 || inClause.has(u) || proven.has(u)) continue;
+          if (visited.has(u)) continue;
+          if (this.reasonKind[u] !== 1 && this.reasonKind[u] !== 2) { redundant = false; break; }
+          visited.add(u);
+          for (const q of this.reasonLits(u)) {
+            const w = q >> 1;
+            if (this.level[w] > 0 && !inClause.has(w) && !visited.has(w)) stack.push(w);
+          }
+        }
+        if (redundant) { proven.add(v); for (const u of visited) proven.add(u); }
+        else kept.push(learnt[i]);
       }
       learnt.length = 0;
       learnt.push(...kept);
+      levelsSeen.clear();
+      for (let i = 1; i < learnt.length; i++) levelsSeen.add(this.level[learnt[i] >> 1]);
+      levelsSeen.add(curLevel);
     }
     let backtrackLevel = 0, maxIdx = 1;
     for (let i = 1; i < learnt.length; i++) {
@@ -704,21 +673,21 @@ class CDCL {
         const v = lit >> 1;
         this.phase[v] = this.assign[v];
         this.assign[v] = 0;
-        this.reasonKind[v] = 0;
+        this.trailPos[v] = -1;
         this.heapInsert(v);
       }
     }
     this.qhead = this.trail.length;
-    this.lineQueue.length = 0;
-    this.inQueue.fill(0);
+    // Keep pending line work: lines queued by assignments that survive
+    // the backtrack still need processing (dropping them would leave
+    // propagation incomplete). Lines queued by popped assignments are
+    // harmless to reprocess.
   }
   reduceDB() {
-    // delete half of learnt clauses with lbd > 2 (keep short/high-quality)
     const cand = [];
     for (let i = 0; i < this.clauses.length; i++) {
       const c = this.clauses[i];
       if (c.deleted || c.lbd <= 2 || c.lits.length <= 2) continue;
-      // keep reasons of assigned vars
       let isReason = false;
       for (const lit of c.lits) { const v = lit >> 1; if (this.assign[v] && this.reasonKind[v] === 2 && this.reasonClause[v] === i) { isReason = true; break; } }
       if (!isReason) cand.push(i);
@@ -726,17 +695,222 @@ class CDCL {
     cand.sort((a, b) => (this.clauses[b].lbd - this.clauses[a].lbd) || (this.clauses[b].lits.length - this.clauses[a].lits.length));
     const del = Math.floor(cand.length / 2);
     for (let i = 0; i < del; i++) this.clauses[cand[i]].deleted = true;
-    // compact pool: keep reason segments of level-0 assigned vars
-    const newPool = [];
-    for (const lit of this.trail) {
-      const v = lit >> 1;
-      if (this.reasonKind[v] === 1) {
-        const start = this.reasonStart[v], len = this.reasonLen[v];
-        this.reasonStart[v] = newPool.length;
-        for (let i = 0; i < len; i++) newPool.push(this.pool[start + i]);
+  }
+  // components of unassigned cells under row/column coupling
+  components() {
+    const { W, H, assign, parent } = this;
+    for (let i = 0; i < this.N; i++) parent[i] = assign[i] === 0 ? i : -1;
+    const find = x => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
+    for (let r = 0; r < H; r++) {
+      let f = -1;
+      for (let c = 0; c < W; c++) { const i = r * W + c; if (assign[i] === 0) { if (f < 0) f = i; else union(f, i); } }
+    }
+    for (let c = 0; c < W; c++) {
+      let f = -1;
+      for (let r = 0; r < H; r++) { const i = r * W + c; if (assign[i] === 0) { if (f < 0) f = i; else union(f, i); } }
+    }
+    const by = new Map();
+    for (let i = 0; i < this.N; i++) {
+      if (assign[i] !== 0) continue;
+      const rt = find(i);
+      if (!by.has(rt)) by.set(rt, []);
+      by.get(rt).push(i);
+    }
+    return [...by.values()].sort((a, b) => (a.length - b.length) || (a[0] - b[0]));
+  }
+  setBranchSet() {
+    const comps = this.components();
+    if (!comps.length) { this.branchSet = []; return false; }
+    this.branchSet = comps[0];
+    this.branchMask.fill(0);
+    for (const v of this.branchSet) this.branchMask[v] = 1;
+    if (this.branchMode === 'line' || this.phaseMode === 'frac') {
+      const { W, H } = this;
+      const fr = new Float64Array(this.N), fc = new Float64Array(this.N);
+      for (let li = 0; li < W + H; li++) {
+        const { L, n, kind, idx } = this.loadLine(li);
+        if (this.branchMode === 'line') {
+          const cnt = this.kit.countPaths(L, n, 1e6);
+          if (kind === 0) this.rowCnt[idx] = cnt; else this.colCnt[idx] = cnt;
+        }
+        if (this.phaseMode === 'frac') {
+          const f = this.kit.lineFrac(L, n);
+          if (kind === 0) { for (let c = 0; c < W; c++) fr[idx * W + c] = f ? f[c] : 0.5; }
+          else { for (let r = 0; r < H; r++) fc[r * W + idx] = f ? f[r] : 0.5; }
+        }
+      }
+      if (this.phaseMode === 'frac') {
+        for (const v of this.branchSet) this.phase[v] = ((fr[v] + fc[v]) / 2 >= 0.5) ? 1 : 2;
       }
     }
-    this.pool = newPool;
+    this.heapRebuild();
+    return true;
+  }
+  branchSetDone() {
+    if (!this.branchSet) return false;
+    for (const v of this.branchSet) if (this.assign[v] === 0) return false;
+    return true;
+  }
+  // Commit a fully assigned branch component at level 0. Returns 'ok'|'unsat'|'solved'.
+  commitBranch() {
+    const vals = this.branchSet.map(v => this.assign[v]);
+    const cells = this.branchSet.slice();
+    this.cancelUntil(0);
+    for (let i = 0; i < cells.length; i++) {
+      this.enqueue((cells[i] << 1) | (vals[i] === 1 ? 0 : 1), 3, 0);
+    }
+    this.commits++;
+    const confl = this.propagate();
+    if (confl) { log('UNSAT commit conflict', { confl }); return 'unsat'; }
+    if (!this.setBranchSet()) return 'solved';
+    return 'ok';
+  }
+  luby(i) {
+    let k = 1;
+    while ((1 << k) - 1 < i) k++;
+    if (i === (1 << k) - 1) return 1 << (k - 1);
+    return this.luby(i - (1 << (k - 1)) + 1);
+  }
+  shouldRestart() {
+    if (this.confSinceRestart >= 100 * this.luby(this.restartIdx + 1)) return true;
+    if (this.confSinceRestart < 50) return false;
+    const globalAvg = this.lbdSum / Math.max(1, this.lbdCount);
+    const recentAvg = this.lbdQueueSum / Math.max(1, this.lbdQueue.length);
+    return recentAvg > globalAvg * 1.1;
+  }
+  // Handle a conflict chain. Returns 'ok' | 'unsat' | 'restarted'.
+  handleConflicts(confl) {
+    while (confl) {
+      this.conflicts++;
+      this.confSinceRestart++;
+      this.varInc *= this.decay;
+      if (this.trailLim.length === 0) { log('UNSAT level0 conflict', { confl }); return 'unsat'; }
+      const { clause, backtrackLevel, lbd } = this.analyze(confl);
+      if (clause.length === 0) { log('UNSAT analyze empty', { confl }); return 'unsat'; }
+      this.lbdSum += lbd; this.lbdCount++;
+      this.lbdQueue.push(lbd); this.lbdQueueSum += lbd;
+      if (this.lbdQueue.length > 50) this.lbdQueueSum -= this.lbdQueue.shift();
+      this.cancelUntil(backtrackLevel);
+      if (clause.length === 1) {
+        if (!this.enqueue(clause[0], 3, 0)) return 'unsat';
+      } else {
+        const ci = this.clauses.length;
+        this.clauses.push({ lits: clause.slice(), lbd, deleted: false });
+        for (const lit of clause) { const v = lit >> 1; this.sacDirty.add((v / this.W) | 0); this.sacDirty.add(this.H + (v % this.W)); }
+        this.watches[clause[0]].push(ci);
+        this.watches[clause[1]].push(ci);
+        this.enqueue(clause[0], 2, ci);
+      }
+      confl = this.propagate();
+      if (!confl && this.shouldRestart()) {
+        this.confSinceRestart = 0;
+        this.restartIdx++;
+        this.cancelUntil(0);
+        this.reduceDB();
+        return 'restarted';
+      }
+    }
+    return 'ok';
+  }
+  // Failed-literal probing at level 0 over the current branch component.
+  // Returns 'learned' if a unit/clause was learned, else 'ok'.
+  probeRound(workCap) {
+    const startWork = this.kit.work;
+    const cand = this.branchSet.filter(v => this.assign[v] === 0);
+    cand.sort((a, b) => (this.activity[b] - this.activity[a]) || (a - b));
+    const top = cand.slice(0, 24);
+    let bestVar = -1, bestScore = -1;
+    for (const v of top) {
+      if (this.kit.work - startWork > workCap) break;
+      if (this.assign[v] !== 0) continue;
+      let score = 1;
+      let learned = false;
+      for (const val of [this.phase[v], this.phase[v] === 1 ? 2 : 1]) {
+        const lim = this.trail.length;
+        this.trailLim.push(lim);
+        this.enqueue((v << 1) | (val === 1 ? 0 : 1), 0, 0);
+        this.probes++;
+        const confl = this.propagate();
+        if (confl) {
+          const r = this.handleConflicts(confl);
+          if (r === 'unsat') { this.done = 'unsat'; return 'learned'; }
+          learned = true;
+          break;
+        }
+        score *= (this.trail.length - lim);
+        this.cancelUntil(0);
+      }
+      if (learned) return 'learned';
+      if (score > bestScore) { bestScore = score; bestVar = v; }
+    }
+    if (bestVar >= 0) {
+      this.probeChoice = bestVar;
+      for (let i = 0; i < 3; i++) this.bumpVar(bestVar);
+    }
+    return 'ok';
+  }
+  // Singleton-consistency probing: probe unassigned vars (both values,
+  // ordered by fewest line placements first), assign forced vars at
+  // level 0 via learnt units, repeat until a round forces nothing new
+  // or the work cap is spent. With fullRounds=false, candidates are
+  // restricted to vars in lines touched by new level-0 information
+  // (sacDirty) since the last SAC - far cheaper on restarts.
+  sac(capWork, fullRounds = true) {
+    const startWork = this.kit.work;
+    let changed = true;
+    let rounds = 0;
+    while (changed && this.kit.work - startWork < capWork && !this.done) {
+      changed = false;
+      rounds++;
+      // line placement counts under current (level-0) assignments
+      const rowCnt = new Float64Array(this.H), colCnt = new Float64Array(this.W);
+      for (let li = 0; li < this.W + this.H; li++) {
+        const { L, n, kind, idx } = this.loadLine(li);
+        const cnt = this.kit.countPaths(L, n, 1e6);
+        if (kind === 0) rowCnt[idx] = cnt; else colCnt[idx] = cnt;
+      }
+      const vars = [];
+      if (fullRounds) {
+        for (let v = 0; v < this.N; v++) if (this.assign[v] === 0) vars.push(v);
+      } else {
+        const seen = new Set();
+        for (const li of this.sacDirty) {
+          const n = li < this.H ? this.W : this.H;
+          const kind = li < this.H ? 0 : 1;
+          const idx = li < this.H ? li : li - this.H;
+          for (let p = 0; p < n; p++) {
+            const v = this.cellAt(kind, idx, p);
+            if (this.assign[v] === 0 && !seen.has(v)) { seen.add(v); vars.push(v); }
+          }
+        }
+      }
+      this.sacDirty.clear();
+      vars.sort((a, b) => {
+        const ka = Math.min(rowCnt[(a / this.W) | 0], colCnt[a % this.W]);
+        const kb = Math.min(rowCnt[(b / this.W) | 0], colCnt[b % this.W]);
+        return (ka - kb) || (this.activity[b] - this.activity[a]) || (a - b);
+      });
+      for (const v of vars) {
+        if (this.kit.work - startWork >= capWork) break;
+        if (this.assign[v] !== 0) continue;
+        for (const val of [this.phase[v], this.phase[v] === 1 ? 2 : 1]) {
+          this.trailLim.push(this.trail.length);
+          this.enqueue((v << 1) | (val === 1 ? 0 : 1), 0, 0);
+          this.probes++;
+          const confl = this.propagate();
+          if (confl) {
+            const r = this.handleConflicts(confl);
+            if (r === 'unsat') { this.done = 'unsat'; return; }
+            changed = true;
+            break;
+          }
+          this.cancelUntil(0);
+        }
+      }
+      log('sac round', rounds, 'changed', changed, 'lvl0', this.trailLim.length ? this.trailLim[0] : this.trail.length, 'work+', this.kit.work - startWork);
+    }
+    this.setBranchSet();
   }
   initPhases() {
     const { W, H } = this;
@@ -747,65 +921,87 @@ class CDCL {
     for (let i = 0; i < this.N; i++) {
       const p = (fr[i] + fc[i]) / 2;
       this.phase[i] = p >= 0.5 ? 1 : 2;
-      this.activity[i] = 1 - Math.abs(p - 0.5) * 2;
+      let x = ((i + 1) * 2654435761 ^ (this.seed * 40503)) >>> 0;
+      x ^= x >> 13; x = (x * 1274126177) >>> 0; x ^= x >> 16;
+      this.activity[i] = (1 - Math.abs(p - 0.5) * 2) + (x / 4294967296) * 0.01;
     }
   }
+  unassignedCount() {
+    let c = 0;
+    for (let i = 0; i < this.N; i++) if (this.assign[i] === 0) c++;
+    return c;
+  }
   // Resumable. Returns 'solved' | 'budget' | 'unsat'.
-  solve(workBudget) {
+  solve(budget) {
     if (this.done) return this.done;
+    this.kit.nodel = this.nodel;
     if (!this.started) {
       this.started = true;
       this.initPhases();
       for (let li = 0; li < this.W + this.H; li++) this.queueLine(li);
       const c0 = this.propagate();
       if (c0) { this.done = 'unsat'; return this.done; }
-      for (let v = 0; v < this.N; v++) if (this.assign[v] === 0) this.heapInsert(v);
+      if (!this.setBranchSet()) { this.done = 'solved'; return this.done; }
     }
-    const workLimit = this.work + workBudget;
+    const workLimit = this.kit.work + budget;
+    if (this.sacWork > 0 && !this.sacDone) {
+      this.sacDone = true;
+      this.sac(Math.min(this.sacWork, budget), true);
+      this.sacDirty.clear();
+      if (this.done) return this.done;
+      if (!this.branchSet || !this.branchSet.length) { this.done = 'solved'; return this.done; }
+    }
     while (true) {
-      if (this.work > workLimit) return 'budget';
+      if (this.done) return this.done;
+      if (this.kit.work > workLimit) return 'budget';
+      if (this.branchSetDone()) {
+        const r = this.commitBranch();
+        if (r === 'unsat') { this.done = 'unsat'; return this.done; }
+        if (r === 'solved') { this.done = 'solved'; return this.done; }
+        continue;
+      }
       let v = -1;
-      while (this.heap.length) { const cand = this.heapPop(); if (this.assign[cand] === 0) { v = cand; break; } }
-      if (v < 0) { this.done = 'solved'; return this.done; }
-      this.trailLim.push(this.trail.length);
-      this.reasonKind[v] = 0;
-      this.enqueue((v << 1) | (this.phase[v] === 1 ? 0 : 1));
-      let confl = this.propagate();
-      while (confl) {
-        this.conflicts++;
-        this.confSinceRestart++;
-        this.varInc *= 1.05;
-        if (this.trailLim.length === 0) { this.done = 'unsat'; return this.done; }
-        const { clause, backtrackLevel, lbd } = this.analyze(confl);
-        if (clause.length === 0) { this.done = 'unsat'; return this.done; }
-        this.lbdSum += lbd; this.lbdCount++;
-        this.cancelUntil(backtrackLevel);
-        if (clause.length === 1) {
-          this.reasonKind[clause[0] >> 1] = 1;
-          this.reasonLine[clause[0] >> 1] = -2147483648;
-          this.reasonStart[clause[0] >> 1] = this.pool.length;
-          this.reasonLen[clause[0] >> 1] = 0;
-          if (!this.enqueue(clause[0])) { this.done = 'unsat'; return this.done; }
-        } else {
-          const ci = this.clauses.length;
-          this.clauses.push({ lits: Int32Array.from(clause), lbd, deleted: false });
-          this.watches[clause[0]].push(ci);
-          this.watches[clause[1]].push(ci);
-          this.reasonKind[clause[0] >> 1] = 2;
-          this.reasonClause[clause[0] >> 1] = ci;
-          this.enqueue(clause[0]);
+      if (this.probeChoice >= 0 && this.assign[this.probeChoice] === 0 && this.branchMask[this.probeChoice]) {
+        v = this.probeChoice;
+      }
+      this.probeChoice = -1;
+      if (v < 0 && this.branchMode === 'line') {
+        const cand = [];
+        while (this.heap.length && cand.length < 30) {
+          const c = this.heapPop();
+          if (this.assign[c] === 0 && this.branchMask[c]) cand.push(c);
         }
-        confl = this.propagate();
-        if (this.work > workLimit) return 'budget';
-        // Glucose-style restart: recent LBD average vs global
-        if (this.confSinceRestart >= 50) {
-          const globalAvg = this.lbdSum / Math.max(1, this.lbdCount);
-          if (lbd > globalAvg * 1.1 || this.confSinceRestart > 2000) {
-            this.restartIdx++;
-            this.confSinceRestart = 0;
-            this.cancelUntil(0);
-            this.reduceDB();
-            break;
+        let bestScore = -Infinity;
+        for (const c of cand) {
+          const mc = Math.min(this.rowCnt[(c / this.W) | 0], this.colCnt[c % this.W]);
+          const score = this.activity[c] / Math.sqrt(mc + 1);
+          if (score > bestScore) { bestScore = score; v = c; }
+        }
+        for (const c of cand) if (c !== v) this.heapInsert(c);
+      }
+      while (v < 0 && this.heap.length) {
+        const cand = this.heapPop();
+        if (this.assign[cand] === 0 && this.branchMask[cand]) v = cand;
+      }
+      if (v < 0) { this.heapRebuild(); continue; }
+      this.decisions++;
+      this.trailLim.push(this.trail.length);
+      this.enqueue((v << 1) | (this.phase[v] === 1 ? 0 : 1), 0, 0);
+      const confl = this.propagate();
+      if (confl) {
+        const r = this.handleConflicts(confl);
+        if (r === 'unsat') { this.done = 'unsat'; return this.done; }
+        if (r === 'restarted') {
+          if (!this.setBranchSet()) { this.done = 'solved'; return this.done; }
+          if (this.sacRestartWork > 0 && this.kit.work < workLimit) {
+            this.sac(Math.min(this.sacRestartWork, workLimit - this.kit.work), false);
+            if (this.done) return this.done;
+            if (!this.branchSet || !this.branchSet.length) { this.done = 'solved'; return this.done; }
+          } else if (this.probing && this.kit.work < workLimit) {
+            this.probeRound(Math.min(6000, workLimit - this.kit.work));
+            if (this.done) return this.done;
+            // probing may have assigned branch cells; refresh component view
+            if (this.trailLim.length === 0) this.setBranchSet();
           }
         }
       }
@@ -862,7 +1058,8 @@ function gridText(puz, grid) {
   return rows.join('\n') + '\n';
 }
 
-// ---------- driver with deterministic work budgets ----------
+// ---------- driver ----------
+const TOTAL_POOL = 8200000; // line-DP work units, calibrated for ~20s local worst case (judge wall 60s, timeout scores nothing)
 function main() {
   mkdirSync(OUT, { recursive: true });
   const names = readdirSync(IN).filter(n => existsSync(join(IN, n, 'puzzle.txt'))).sort();
@@ -874,82 +1071,120 @@ function main() {
     try { puz.rowLines = puz.rowClues.map(buildLine); puz.colLines = puz.colClues.map(buildLine); } catch (e) { continue; }
     puz.area = puz.W * puz.H;
     puz.solved = false;
-    puz.dpll = null;
-    puz.cdcl = null;
-    puz.dpllChunks = 0;
-    puz.cdclChunks = 0;
+    puz.solvers = [null, null, null, null, null];
+    puz.spent = 0;
     puzzles.push(puz);
-    // fallback output first (format-valid), overwritten on solve
     const dir = join(OUT, name);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'solution.txt'), gridText(puz, new Int8Array(puz.area)));
   }
+  if (!puzzles.length) return;
   const maxN = Math.max(...puzzles.map(p => Math.max(p.W, p.H)));
   const kit = new LineKit(maxN);
-  const solveWith = (puz, engine, budget) => {
-    if (puz.solved || budget <= 0) return;
-    try { solveWithInner(puz, engine, budget); } catch (e) { log(puz.name, engine, 'error', String(e)); }
-  };
-  const solveWithInner = (puz, engine, budget) => {
-    if (engine === 'dpll') {
-      if (!puz.dpll) puz.dpll = new DPLL(puz, kit);
-      if (puz.dpll.done) return;
-      const res = puz.dpll.solve(budget);
-      log(puz.name, 'dpll', res, 'work', puz.dpll.work, 'conf', puz.dpll.conflicts);
-      if (res === 'solved' && verify(puz, puz.dpll.grid)) {
+  // Portfolio variants: CDCL trajectories on these instances are
+  // heavy-tailed, so seed/parameter diversity is worth real budget.
+  const OPTS = [
+    { seed: 11, decay: 1.05, probing: true },
+    { seed: 555, decay: 1.08, probing: true },
+    { seed: 11, decay: 1.05, probing: true, sacWork: 500000, sacRestartWork: 120000 },
+    { seed: 97, decay: 1.02, probing: true, sacWork: 500000, nodel: true, explCache: true, branch: 'line', phase: 'frac' },
+    { seed: 11, decay: 1.05, probing: true, sacRestartWork: 120000 },
+  ];
+  const lvl0Of = s => (s.trailLim.length ? s.trailLim[0] : s.trail.length);
+  let poolLeft = TOTAL_POOL;
+  const runSlice = (puz, which, budget) => {
+    if (puz.solved || budget <= 0 || poolLeft <= 0) return;
+    const b = Math.min(budget, poolLeft);
+    if (!puz.solvers[which]) puz.solvers[which] = new Solver(puz, kit, OPTS[which]);
+    const solver = puz.solvers[which];
+    if (solver.done) return;
+    const before = kit.work;
+    let res;
+    try { res = solver.solve(b); } catch (e) { log(puz.name, which, 'error', String(e)); solver.done = 'unsat'; return; }
+    const used = kit.work - before;
+    poolLeft -= used;
+    puz.spent += used;
+    log(puz.name, 'solver' + which, res, 'work+', used, 'conf', solver.conflicts, 'dec', solver.decisions, 'probes', solver.probes, 'commits', solver.commits, 'unassigned', solver.unassignedCount(), 'poolLeft', poolLeft);
+    if (res === 'solved') {
+      const g = solver.gridArray();
+      if (verify(puz, g)) {
         puz.solved = true;
-        writeFileSync(join(OUT, puz.name, 'solution.txt'), gridText(puz, puz.dpll.grid));
-      }
-    } else {
-      if (!puz.cdcl) puz.cdcl = new CDCL(puz, kit);
-      if (puz.cdcl.done) return;
-      const res = puz.cdcl.solve(budget);
-      log(puz.name, 'cdcl', res, 'work', puz.cdcl.work, 'conf', puz.cdcl.conflicts);
-      if (res === 'solved') {
-        const g = puz.cdcl.gridArray();
-        if (verify(puz, g)) { puz.solved = true; writeFileSync(join(OUT, puz.name, 'solution.txt'), gridText(puz, g)); }
+        writeFileSync(join(OUT, puz.name, 'solution.txt'), gridText(puz, g));
+      } else {
+        log(puz.name, 'solver' + which, 'solved but verify FAILED');
       }
     }
   };
   const smalls = puzzles.filter(p => p.area < 1000);
   const mediums = puzzles.filter(p => p.area >= 1000 && p.area < 2500);
   const bigs = puzzles.filter(p => p.area >= 2500);
-  // global work pools (line-solve units), sized for ~30s worst-case local time
-  let dpllPool = 480000;
-  let cdclPool = 160000;
-  const pooled = (puz, engine, budget) => {
-    if (puz.solved || budget <= 0) return;
-    if (engine === 'dpll') {
-      const b = Math.min(budget, dpllPool);
-      if (b <= 0) return;
-      if (!puz.dpll) puz.dpll = new DPLL(puz, kit);
-      const before = puz.dpll.work;
-      solveWith(puz, 'dpll', b);
-      dpllPool -= (puz.dpll.work - before);
-    } else {
-      const b = Math.min(budget, cdclPool);
-      if (b <= 0) return;
-      if (!puz.cdcl) puz.cdcl = new CDCL(puz, kit);
-      const before = puz.cdcl.work;
-      solveWith(puz, 'cdcl', b);
-      cdclPool -= (puz.cdcl.work - before);
-    }
-  };
-  // Tier 1: smalls are cheap and reliable.
-  for (const p of smalls) { pooled(p, 'dpll', 10000); if (!p.solved) pooled(p, 'cdcl', 20000); }
-  // Tier 2: mediums first (solvable, high value), both engines, seed rotation.
-  for (const p of mediums) pooled(p, 'dpll', 250000);
-  for (const p of mediums) pooled(p, 'cdcl', 120000);
-  // Tier 3: bigs get a modest CDCL lottery share.
-  for (let round = 0; round < 2; round++) {
-    for (const p of bigs) pooled(p, 'cdcl', 30000);
-    if (bigs.every(p => p.solved)) break;
+  // Tier 1: smalls are cheap.
+  for (const p of smalls) { runSlice(p, 0, 60000); if (!p.solved) runSlice(p, 2, 60000); }
+  // Tier 2: mediums - SAC variant first (it cracks them at the root),
+  // then the restart-SAC variant, then plain variants. Mediums are
+  // worth as much as bigs and far more solvable: fund them properly.
+  for (const p of mediums) {
+    runSlice(p, 2, 700000);
+    if (!p.solved) runSlice(p, 4, 1500000);
+    if (!p.solved) runSlice(p, 0, 1500000);
+    if (!p.solved) runSlice(p, 1, 1500000);
   }
-  // Tier 4: medium insurance with reseeded DPLL, then big DPLL pass.
-  for (const p of mediums) pooled(p, 'dpll', 150000);
-  for (const p of bigs) pooled(p, 'dpll', 120000);
-  // Tier 5: leftovers.
-  for (const p of [...mediums, ...bigs]) { pooled(p, 'cdcl', 60000); pooled(p, 'dpll', 100000); }
-  log('pools left dpll', dpllPool, 'cdcl', cdclPool);
+  // Tier 3a: bigs progress probe - a short V0 run each; the level-0
+  // assignment fraction is a strong solvability signal.
+  for (const p of bigs) {
+    runSlice(p, 0, 400000);
+    p.lvl0frac = p.solvers[0] ? lvl0Of(p.solvers[0]) / p.area : 0;
+  }
+  bigs.sort((a, b) => b.lvl0frac - a.lvl0frac);
+  log('big order', bigs.map(p => p.name + ':' + p.lvl0frac.toFixed(3)).join(' '));
+  // Tier 3b: per big, probe both main variants (plain V0 and
+  // restart-SAC V4), then concentrate alternating slices starting
+  // with whichever variant shows more level-0 progress on this big.
+  for (const p of bigs) {
+    if (p.solved || poolLeft <= 0) continue;
+    runSlice(p, 0, 1200000);
+    if (!p.solved) runSlice(p, 4, 1000000);
+    if (!p.solved) {
+      const f0 = lvl0Of(p.solvers[0]) / p.area;
+      const f4 = p.solvers[4] ? lvl0Of(p.solvers[4]) / p.area : 0;
+      const best = f4 > f0 ? 4 : 0;
+      const other = best === 0 ? 4 : 0;
+      log('big', p.name, 'best variant', best, 'frac0', f0.toFixed(3), 'frac4', f4.toFixed(3));
+      runSlice(p, best, 4000000);
+      if (!p.solved) runSlice(p, other, 4000000);
+      if (!p.solved) runSlice(p, best, 4000000);
+      if (!p.solved) runSlice(p, other, 4000000);
+    }
+    if (!p.solved) runSlice(p, 1, 2000000);
+    if (!p.solved) runSlice(p, 2, 1500000);
+    if (!p.solved) runSlice(p, 3, 1500000);
+  }
+  // Tier 3c: leftover pool round-robin across unsolved bigs/variants.
+  let pass = 0;
+  while (poolLeft > 0 && bigs.some(p => !p.solved)) {
+    let progressed = false;
+    for (const p of bigs) {
+      if (p.solved) continue;
+      const which = [3, 0, 4, 1, 2][pass % 5];
+      const before = p.spent;
+      runSlice(p, which, 600000);
+      if (p.spent > before) progressed = true;
+      if (poolLeft <= 0) break;
+    }
+    pass++;
+    if (!progressed) break;
+  }
+  // Tier 4: any leftover to unsolved mediums and smalls.
+  for (const p of [...mediums, ...smalls]) {
+    let which = 1;
+    while (!p.solved && poolLeft > 0) {
+      const before = p.spent;
+      runSlice(p, which, 500000);
+      which = (which + 1) % 5;
+      if (p.spent === before) break;
+    }
+  }
+  log('done poolLeft', poolLeft, 'solved', puzzles.filter(p => p.solved).map(p => p.name).join(','), 'workMix solve/path/count/frac', kit.wSolve, kit.wPath, kit.wCount, kit.wFrac);
 }
-main();
+if (!process.env.NONOGRAM_NO_MAIN) main();
+export { buildLine, LineKit, Solver, parsePuzzle, verify, gridText };
