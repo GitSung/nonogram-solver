@@ -306,33 +306,42 @@ const puzzles = ids.map(id => {
 const TOTAL_BUDGET = 720000;
 const solvers = puzzles.map(p => new Solver(p.W, p.H, p.rows, p.cols, Infinity, hashSeed(p.text)));
 const results = new Array(puzzles.length).fill(null);
+
+// Write a format-valid fallback for every puzzle up front, then overwrite
+// each as it is solved: a timeout or crash late in the run then costs only
+// the unsolved puzzles, never the whole set.
+function writeSolution(p, grid) {
+  const lines = [];
+  for (let r = 0; r < p.H; r++) {
+    let s = '';
+    for (let c = 0; c < p.W; c++) s += grid && grid[r * p.W + c] === 1 ? '#' : '.';
+    lines.push(s);
+  }
+  mkdirSync(join(OUT, p.id), { recursive: true });
+  writeFileSync(join(OUT, p.id, 'solution.txt'), lines.join('\n') + '\n');
+}
+for (const p of puzzles) writeSolution(p, null);
+
 let spent = 0;
 for (let i = 0; i < puzzles.length; i++) {
   const p = puzzles[i];
   const area = p.W * p.H;
   const slice = area < 1000 ? 5000 : area < 2500 ? 300000 : 25000;
   const before = solvers[i].work;
-  results[i] = solvers[i].solveSlice(slice);
+  try { results[i] = solvers[i].solveSlice(slice); } catch { results[i] = null; }
   spent += solvers[i].work - before;
+  if (results[i]) writeSolution(p, results[i]);
+  else if (solvers[i].base) writeSolution(p, solvers[i].base);
 }
+// Whatever the easy puzzles did not spend goes to the unsolved ones,
+// smallest first (they are the most likely to finish).
 let remaining = TOTAL_BUDGET - spent;
 const byArea = puzzles.map((p, i) => i).sort((a, b) => puzzles[a].W * puzzles[a].H - puzzles[b].W * puzzles[b].H);
 for (const i of byArea) {
   if (remaining <= 0) break;
   if (results[i]) continue;
   const before = solvers[i].work;
-  results[i] = solvers[i].solveSlice(remaining);
+  try { results[i] = solvers[i].solveSlice(remaining); } catch { results[i] = null; }
   remaining -= solvers[i].work - before;
-}
-for (let i = 0; i < puzzles.length; i++) {
-  const p = puzzles[i];
-  const grid = results[i] ?? solvers[i].base;
-  const lines = [];
-  for (let r = 0; r < p.H; r++) {
-    let s = '';
-    for (let c = 0; c < p.W; c++) s += grid[r * p.W + c] === 1 ? '#' : '.';
-    lines.push(s);
-  }
-  mkdirSync(join(OUT, p.id), { recursive: true });
-  writeFileSync(join(OUT, p.id, 'solution.txt'), lines.join('\n') + '\n');
+  if (results[i]) writeSolution(puzzles[i], results[i]);
 }
