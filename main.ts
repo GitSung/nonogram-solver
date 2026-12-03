@@ -382,8 +382,8 @@ class DPLL {
     const r = (best / W) | 0, c = best % W;
     let first = this.phase[best];
     if (first < 0) {
-      this.loadRow(g, r); const fr = this.kit.lineFrac(this.rows[r], W)[c];
-      this.loadCol(g, c); const fc = this.kit.lineFrac(this.cols[c], H)[r];
+      this.loadRow(g, r); const frA = this.kit.lineFrac(this.rows[r], W); const fr = frA ? frA[c] : 0.5;
+      this.loadCol(g, c); const fcA = this.kit.lineFrac(this.cols[c], H); const fc = fcA ? fcA[r] : 0.5;
       const p = fr * fc / (fr * fc + (1 - fr) * (1 - fc) + 1e-12);
       first = p >= 0.5 ? 1 : 0;
     }
@@ -640,7 +640,12 @@ class CDCL {
     let pathC = 0;
     let p = -1;
     let idx = this.trail.length - 1;
-    const curLevel = this.trailLim.length;
+    // Effective conflict level: a line conflict can involve only lower-level
+    // vars (cancelUntil drops pending line work), so run 1UIP at the max
+    // level actually present in the conflict clause.
+    let curLevel = 0;
+    for (const q of confl) { const lv = this.level[q >> 1]; if (lv > curLevel) curLevel = lv; }
+    if (curLevel === 0) return { clause: [], backtrackLevel: 0, lbd: 0 };
     const levelsSeen = new Set();
     do {
       const lits = p === -1 ? confl : this.reasonLits(p >> 1);
@@ -655,7 +660,8 @@ class CDCL {
           else { learnt.push(q); levelsSeen.add(this.level[v]); }
         }
       }
-      while (!this.seen[this.trail[idx] >> 1]) idx--;
+      while (idx >= 0 && !this.seen[this.trail[idx] >> 1]) idx--;
+      if (idx < 0) return { clause: [], backtrackLevel: 0, lbd: 0 };
       p = this.trail[idx--];
       this.seen[p >> 1] = 0;
       pathC--;
@@ -736,8 +742,8 @@ class CDCL {
     const { W, H } = this;
     const cells = this.kit.cells;
     const fr = new Float64Array(this.N), fc = new Float64Array(this.N);
-    for (let r = 0; r < H; r++) { cells.fill(-1, 0, W); const f = this.kit.lineFrac(this.rows[r], W); for (let c = 0; c < W; c++) fr[r * W + c] = f[c]; }
-    for (let c = 0; c < W; c++) { cells.fill(-1, 0, H); const f = this.kit.lineFrac(this.cols[c], H); for (let r = 0; r < H; r++) fc[r * W + c] = f[r]; }
+    for (let r = 0; r < H; r++) { cells.fill(-1, 0, W); const f = this.kit.lineFrac(this.rows[r], W); for (let c = 0; c < W; c++) fr[r * W + c] = f ? f[c] : 0.5; }
+    for (let c = 0; c < W; c++) { cells.fill(-1, 0, H); const f = this.kit.lineFrac(this.cols[c], H); for (let r = 0; r < H; r++) fc[r * W + c] = f ? f[r] : 0.5; }
     for (let i = 0; i < this.N; i++) {
       const p = (fr[i] + fc[i]) / 2;
       this.phase[i] = p >= 0.5 ? 1 : 2;
@@ -771,6 +777,7 @@ class CDCL {
         this.varInc *= 1.05;
         if (this.trailLim.length === 0) { this.done = 'unsat'; return this.done; }
         const { clause, backtrackLevel, lbd } = this.analyze(confl);
+        if (clause.length === 0) { this.done = 'unsat'; return this.done; }
         this.lbdSum += lbd; this.lbdCount++;
         this.cancelUntil(backtrackLevel);
         if (clause.length === 1) {
@@ -861,10 +868,10 @@ function main() {
   const names = readdirSync(IN).filter(n => existsSync(join(IN, n, 'puzzle.txt'))).sort();
   const puzzles = [];
   for (const name of names) {
-    const puz = parsePuzzle(readFileSync(join(IN, name, 'puzzle.txt'), 'utf8'));
+    let puz;
+    try { puz = parsePuzzle(readFileSync(join(IN, name, 'puzzle.txt'), 'utf8')); } catch (e) { continue; }
     puz.name = name;
-    puz.rowLines = puz.rowClues.map(buildLine);
-    puz.colLines = puz.colClues.map(buildLine);
+    try { puz.rowLines = puz.rowClues.map(buildLine); puz.colLines = puz.colClues.map(buildLine); } catch (e) { continue; }
     puz.area = puz.W * puz.H;
     puz.solved = false;
     puz.dpll = null;
@@ -881,6 +888,9 @@ function main() {
   const kit = new LineKit(maxN);
   const solveWith = (puz, engine, budget) => {
     if (puz.solved || budget <= 0) return;
+    try { solveWithInner(puz, engine, budget); } catch (e) { log(puz.name, engine, 'error', String(e)); }
+  };
+  const solveWithInner = (puz, engine, budget) => {
     if (engine === 'dpll') {
       if (!puz.dpll) puz.dpll = new DPLL(puz, kit);
       if (puz.dpll.done) return;
@@ -905,8 +915,8 @@ function main() {
   const mediums = puzzles.filter(p => p.area >= 1000 && p.area < 2500);
   const bigs = puzzles.filter(p => p.area >= 2500);
   // global work pools (line-solve units), sized for ~30s worst-case local time
-  let dpllPool = 560000;
-  let cdclPool = 190000;
+  let dpllPool = 480000;
+  let cdclPool = 160000;
   const pooled = (puz, engine, budget) => {
     if (puz.solved || budget <= 0) return;
     if (engine === 'dpll') {
