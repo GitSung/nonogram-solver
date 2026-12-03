@@ -335,7 +335,7 @@ class LineKit {
     this.work += 24;
     this.wFrac++;
     const { S, t0, t1, accM, pred1, pred2 } = L;
-    for (let i = 0; i < n; i++) w1[i] = w1[i] < 1e-12 ? 1e-12 : w1[i] > 1 - 1e-12 ? 1 - 1e-12 : w1[i];
+    for (let i = 0; i < n; i++) w1[i] = w1[i] < 1e-15 ? 1e-15 : w1[i] > 1 - 1e-15 ? 1 - 1e-15 : w1[i];
     const F = this.Fc, B = this.Bc;
     const mark = this.activeMark;
     if (!this.fwdActive || this.fwdActive.length < (n + 1) * 160) { this.fwdActive = new Int32Array((n + 1) * 160); this.fwdLen = new Int32Array(n + 1); }
@@ -500,6 +500,13 @@ class Solver {
     this.bpTol = opts.bpTol ?? 2e-4;
     this.bpReinforce = opts.bpReinforce ?? 0;
     this.bpField = null;
+    // SAC-on-stall: when BP can no longer decide the residual core,
+    // probe core vars (both values) at the base frontier; conflicts
+    // learn clauses/units, non-conflicting probes cancel back to the
+    // base, so BP guidance survives.
+    this.sacStallWork = opts.sacStallWork || 0;
+    this.sacStallRounds = 0;
+    this.lookaheadCore = opts.lookaheadCore ?? 700;
     this.bpDone = false;
     this.bpMr = null; this.bpMc = null;     // warm-start messages (log-odds)
     this.bpPhase = null;                    // quantized BP beliefs -> phases
@@ -1050,6 +1057,44 @@ class Solver {
     }
     return 'ok';
   }
+  // Lookahead branching for small cores: probe both values of the
+  // most active branch vars, score by propagation-gain product,
+  // learn from any failed literal. Returns 'learned' if a conflict
+  // was learned (caller should re-decide), else 'ok' with
+  // probeChoice/lookaheadVal set.
+  lookaheadRound(topK) {
+    const cand = this.branchSet.filter(v => this.assign[v] === 0);
+    cand.sort((a, b) => (this.activity[b] - this.activity[a]) || (a - b));
+    const top = cand.slice(0, topK);
+    let bestVar = -1, bestScore = -1, bestVal = 1;
+    const baseLvl = this.trailLim.length;
+    for (const v of top) {
+      if (this.assign[v] !== 0) continue;
+      let g1 = 0, g2 = 0;
+      let learned = false;
+      for (const val of [this.phase[v], this.phase[v] === 1 ? 2 : 1]) {
+        const lim = this.trail.length;
+        this.trailLim.push(lim);
+        this.enqueue((v << 1) | (val === 1 ? 0 : 1), 0, 0);
+        this.probes++;
+        const confl = this.propagate();
+        if (confl) {
+          const r = this.handleConflicts(confl);
+          if (r === 'unsat') { this.done = 'unsat'; return 'learned'; }
+          learned = true;
+          break;
+        }
+        const gain = this.trail.length - lim;
+        if (val === this.phase[v]) g1 = gain; else g2 = gain;
+        this.cancelUntil(baseLvl);
+      }
+      if (learned) return 'learned';
+      const score = g1 * g2 + g1 + g2;
+      if (score > bestScore) { bestScore = score; bestVar = v; bestVal = g1 >= g2 ? this.phase[v] : (this.phase[v] === 1 ? 2 : 1); }
+    }
+    if (bestVar >= 0) { this.probeChoice = bestVar; this.lookaheadVal = bestVal; this.lookaheadVar = bestVar; }
+    return 'ok';
+  }
   // Failed-literal probing at level 0 over the current branch component.
   // Returns 'learned' if a unit/clause was learned, else 'ok'.
   probeRound(workCap) {
@@ -1360,6 +1405,22 @@ class Solver {
           if (r === 'solved') { this.done = 'solved'; return this.done; }
           if (r === 'unsat') { this.done = 'unsat'; return this.done; }
           if (r === 'ok') {
+            // stall detection: BP rounds stop shrinking the core
+            const unkNow = this.unassignedCount();
+            if (this.bpStallUnknown === undefined || unkNow < this.bpStallUnknown - 16) {
+              this.bpStallUnknown = unkNow; this.bpStallCount = 0;
+            } else if (++this.bpStallCount >= 3 && this.sacStallWork > 0 && this.sacStallRounds < 3 && unkNow <= 1500 && this.trailLim.length === this.baseLevel) {
+              this.bpStallCount = 0;
+              this.sacStallRounds++;
+              const lvl0Before = this.trailLim.length ? this.trailLim[0] : this.trail.length;
+              this.sac(Math.min(this.sacStallWork, workLimit - this.kit.work), true);
+              if (this.done) return this.done;
+              const lvl0After = this.trailLim.length ? this.trailLim[0] : this.trail.length;
+              log('sacStall(stall) round', this.sacStallRounds, 'lvl0', lvl0Before, '->', lvl0After, 'unassigned', this.unassignedCount(), 'baseLevel', this.baseLevel);
+              if (this.unassignedCount() === 0) { this.done = 'solved'; return this.done; }
+              this.bpStallUnknown = this.unassignedCount();
+              continue;
+            }
             if (this.trailLim.length === this.baseLevel) {
               if (!this.setBranchSet()) { this.done = 'solved'; return this.done; }
             } else {
@@ -1367,7 +1428,19 @@ class Solver {
             }
             continue;
           }
-          // r === 'none': core is BP-undecided; fall through to CDCL.
+          // r === 'none': core is BP-undecided. Try SAC probing on
+          // the core before handing it to CDCL; then allow BP again.
+          if (this.sacStallWork > 0 && this.sacStallRounds < 3 && unk <= 1500) {
+            this.sacStallRounds++;
+            const lvl0Before = this.trailLim.length ? this.trailLim[0] : this.trail.length;
+            this.sac(Math.min(this.sacStallWork, workLimit - this.kit.work), true);
+            if (this.done) return this.done;
+            const lvl0After = this.trailLim.length ? this.trailLim[0] : this.trail.length;
+            log('sacStall round', this.sacStallRounds, 'lvl0', lvl0Before, '->', lvl0After, 'unassigned', this.unassignedCount(), 'baseLevel', this.baseLevel);
+            if (this.unassignedCount() === 0) { this.done = 'solved'; return this.done; }
+            this.bpNoneMark = -1;
+            continue;
+          }
           // Prevent a busy loop: only retry BP after search progress.
           this.bpNoneMark = this.conflicts;
         }
@@ -1377,6 +1450,15 @@ class Solver {
         if (r === 'unsat') { this.done = 'unsat'; return this.done; }
         if (r === 'solved') { this.done = 'solved'; return this.done; }
         continue;
+      }
+      if (this.branchMode === 'lookahead') {
+        let branchUnk = 0;
+        for (const bv of this.branchSet) if (this.assign[bv] === 0) branchUnk++;
+        if (branchUnk > 0 && branchUnk <= (this.lookaheadCore ?? 700)) {
+          const lr = this.lookaheadRound(16);
+          if (this.done) return this.done;
+          if (lr === 'learned') continue;
+        }
       }
       let v = -1;
       if (this.probeChoice >= 0 && this.assign[this.probeChoice] === 0 && this.branchMask[this.probeChoice]) {
@@ -1404,7 +1486,8 @@ class Solver {
       if (v < 0) { this.heapRebuild(); continue; }
       this.decisions++;
       this.trailLim.push(this.trail.length);
-      this.enqueue((v << 1) | (this.phase[v] === 1 ? 0 : 1), 0, 0);
+      const decVal = (this.lookaheadVal !== undefined && this.lookaheadVar === v) ? this.lookaheadVal : this.phase[v];
+      this.enqueue((v << 1) | (decVal === 1 ? 0 : 1), 0, 0);
       const confl = this.propagate();
       if (confl) {
         const r = this.handleConflicts(confl);
@@ -1513,12 +1596,15 @@ function main() {
     { seed: 11, decay: 1.05, probing: true, bpWork: 2400000, bpBatchesPerRun: 1, bpBatchFrac: 0.02, bpIters: 20, bpTol: 0.002, bpDamp: 0.25, bpThresh: 0.995, bpCore: 400 },
     // V2 BP-core: decimate less, CDCL core with BP rephasing
     { seed: 97, decay: 1.02, probing: true, bpWork: 700000, bpBatchesPerRun: 1, bpBatchFrac: 0.02, bpIters: 12, bpTol: 0.01, bpDamp: 0.1, bpThresh: 0.995, bpCore: 1500, rephaseEvery: 5 },
-    // V3 BP-tight2: stricter threshold, smaller batches
+    // V3 BP-tight2: stricter threshold, smaller batches, other seed
     { seed: 555, decay: 1.08, probing: true, bpWork: 2400000, bpBatchesPerRun: 1, bpBatchFrac: 0.01, bpIters: 30, bpTol: 0.001, bpDamp: 0.3, bpThresh: 0.999, bpCore: 300 },
     // V4 CDCL + SAC (v3's medium cracker)
     { seed: 11, decay: 1.05, probing: true, sacWork: 500000, sacRestartWork: 120000 },
     // V5 CDCL plain, different seed/decay
     { seed: 555, decay: 1.08, probing: true },
+    // V6 BP-strict-core800: strict threshold, CDCL core at 800 with
+    // explanation cache + rephasing (cracks BP-resistant larges)
+    { seed: 11, decay: 1.05, probing: true, bpWork: 1000000, bpBatchesPerRun: 1, bpBatchFrac: 0.01, bpIters: 30, bpTol: 0.001, bpDamp: 0.3, bpThresh: 0.999, bpCore: 800, explCache: true, rephaseEvery: 5 },
   ];
   let poolLeft = TOTAL_POOL;
   const runSlice = (puz, which, budget) => {
@@ -1550,8 +1636,9 @@ function main() {
   // early, hard larges still get funded in later phases).
   const byArea = [...puzzles].sort((a, b) => (a.area - b.area) || (a.name < b.name ? -1 : 1));
   const phases = [
-    [0, 500000],   // BP-loose
+    [0, 450000],   // BP-loose
     [1, 1400000],  // BP-tight (capped first pass; round-robin resumes)
+    [6, 1400000],  // BP-strict-core800
     [3, 1400000],  // BP-tight2
     [2, 1200000],  // BP-core + rephase
     [4, 800000],   // CDCL + SAC
@@ -1569,7 +1656,7 @@ function main() {
     let progressed = false;
     for (const p of byArea) {
       if (p.solved) continue;
-      const which = [1, 3, 2, 5, 4, 0][pass % 6];
+      const which = [1, 6, 3, 2, 5, 4, 0][pass % 7];
       const before = p.spent;
       runSlice(p, which, 700000);
       if (p.spent > before) progressed = true;
